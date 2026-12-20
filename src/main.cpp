@@ -3,9 +3,11 @@
 #include <charconv>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string_view>
 #include <system_error>
 #include <string>
+#include <vector>
 
 int main(int argc, char* argv[]) {
     std::uint16_t port = 6379;
@@ -14,8 +16,10 @@ int main(int argc, char* argv[]) {
     bool aof_seen = false;
     bool fsync_seen = false;
     bool io_threads_seen = false;
+    bool save_seen = false;
     bool sync_every_second = true;
     int io_threads = 4;
+    std::vector<net::SnapshotRule> snapshot_rules{{3600, 1}, {300, 100}, {60, 10000}};
 
     // Accept --port and --aof in either order, once each.
     for(int i = 1; i < argc; i += 2){
@@ -50,20 +54,40 @@ int main(int argc, char* argv[]) {
                requested_threads < 1 || requested_threads > 16) break;
             io_threads = requested_threads;
             io_threads_seen = true;
+        } else if(option == "--save"){
+            const std::string_view text(argv[i + 1]);
+            const std::size_t separator = text.find(':');
+            if(separator == std::string_view::npos) break;
+            std::uint64_t seconds = 0;
+            std::uint64_t changes = 0;
+            const auto seconds_result = std::from_chars(
+                text.data(), text.data() + separator, seconds);
+            const auto changes_result = std::from_chars(
+                text.data() + separator + 1, text.data() + text.size(), changes);
+            if(seconds_result.ec != std::errc{} ||
+               seconds_result.ptr != text.data() + separator ||
+               changes_result.ec != std::errc{} ||
+               changes_result.ptr != text.data() + text.size() ||
+               seconds == 0 || seconds > static_cast<std::uint64_t>(
+                   std::numeric_limits<std::int64_t>::max()) || changes == 0) break;
+            if(!save_seen) snapshot_rules.clear();
+            snapshot_rules.push_back({seconds, changes});
+            save_seen = true;
         } else {
             break;
         }
 
         if(i + 2 == argc){
             if(fsync_seen && !aof_seen) break;
+            if(save_seen && !aof_seen) break;
             return net::run_server(port, aof_path, sync_every_second,
-                                   io_threads);
+                                   io_threads, snapshot_rules);
         }
     }
 
     if(argc == 1) return net::run_server(port, aof_path);
     std::cerr << "Usage: " << argv[0]
               << " [--port 1-65535] [--aof path] [--aof-fsync always|everysec]"
-              << " [--io-threads 1-16]\n";
+              << " [--io-threads 1-16] [--save seconds:changes]...\n";
     return 1;
 }

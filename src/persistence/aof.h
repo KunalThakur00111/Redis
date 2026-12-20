@@ -27,6 +27,7 @@ class Aof {
         std::chrono::steady_clock::time_point next_sync_;// stores when the next sync should happen
         std::uint64_t write_generation_ = 0;// a counter increased after each complete AOF record is written. it identifies weather
         //                                     new record arrives during the sync
+        std::uint64_t appended_records_ = 0;
 
         std::mutex sync_mutex_;// protect the field shared by event loop and worker
         std::condition_variable sync_cv_;// let the worker sleep and lets a write or shutdown wake it
@@ -52,6 +53,7 @@ class Aof {
                                 std::string& error);
 
         bool current_offset(std::uint64_t& offset, std::string& error) const;
+        std::uint64_t appended_records() const { return appended_records_; }
         bool next_snapshot_offset(std::uint64_t& offset, std::string& error) const;
 
         bool append_snapshot_checkpoint(std::string_view snapshot,

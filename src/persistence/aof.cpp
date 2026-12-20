@@ -343,6 +343,7 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
 
     if(!write_all(fd_, header, sizeof(header), error) ||
        !write_all(fd_, record.data(), record.size(), error)) return false;
+    appended_records_++;
 
     if(sync_policy_ == SyncPolicy::every_second){
         {

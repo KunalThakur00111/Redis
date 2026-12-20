@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -40,9 +41,10 @@ constexpr std::size_t max_pending_output = 128 * 1024;
 
 static_assert(std::atomic<bool>::is_always_lock_free,
               "SIGINT shutdown needs a lock-free atomic flag");
-std::atomic<bool> stop_requested{false};
 
-void request_stop(int) {
+std::atomic<bool> stop_requested{false};// handles ctrl+c 
+
+void request_stop(int) {// when ctrl+c enters, kernels runs this function immediately
     stop_requested.store(true, std::memory_order_relaxed);
 }
 
@@ -67,14 +69,14 @@ bool make_nonblocking(int socket) {
     // 0 on success and -1 on failure that's why ==0 check
 }
 
-bool enable_tcp_nodelay(int socket) {
+bool enable_tcp_nodelay(int socket) {// it turns nagle algorithm off( small/tiny packets do not have to wait to make big enough size for transfer)
     int enabled = 1;
     return setsockopt(socket, IPPROTO_TCP, TCP_NODELAY,
                       &enabled, sizeof(enabled)) == 0;
 }
 
 // EAGAIN and EWOULDBLOCK mean the socket can be retried later.
-bool would_block() {
+bool would_block() {// means nothing more right now.
     return errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
@@ -202,11 +204,108 @@ bool drain_eventfd(int fd) {
     }
 }
 
-struct DirectExecution {
+struct DirectExecution {// every worker share this
     storage::Database& database;
     persistence::Aof& aof;
     std::mutex mutex;
-    std::atomic<bool> failed{false};
+    std::atomic<bool> failed{false};// a worker raise when something fatal happens( aof write failure or epoll failure )
+};
+
+class RuntimeSnapshots {
+    std::string path_;
+    storage::Database& database_;
+    persistence::Aof& aof_;
+    const std::vector<SnapshotRule>& rules_;
+    std::thread writer_;
+    std::atomic<bool> writer_finished_{false};
+    std::string writer_error_;
+    std::uint64_t saved_records_ = 0;
+    std::uint64_t captured_records_ = 0;
+    std::chrono::steady_clock::time_point last_snapshot_ =
+        std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point retry_after_{};
+
+    void collect(bool wait) {
+        if(!writer_.joinable() ||
+           (!wait && !writer_finished_.load(std::memory_order_acquire))) return;
+        writer_.join();
+        if(writer_error_.empty()){
+            saved_records_ = captured_records_;
+            last_snapshot_ = std::chrono::steady_clock::now();
+        } else {
+            std::cerr << writer_error_ << '\n';
+            retry_after_ = std::chrono::steady_clock::now() +
+                           std::chrono::minutes(1);
+            writer_error_.clear();
+        }
+    }
+
+public:
+    RuntimeSnapshots(const std::string& aof_path, storage::Database& database,
+                     persistence::Aof& aof, const std::vector<SnapshotRule>& rules)
+        : path_(aof_path.empty() ? "" : aof_path + ".snapshot"),
+          database_(database), aof_(aof), rules_(rules) {}
+
+    ~RuntimeSnapshots() { finish(); }
+
+    bool poll(std::mutex* execution_mutex, std::string& error) {
+        collect(false);
+        if(path_.empty() || writer_.joinable()) return true;
+
+        const auto now = std::chrono::steady_clock::now();
+        if(now < retry_after_) return true;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+            now - last_snapshot_).count();
+        bool time_ready = false;
+        for(const SnapshotRule& rule : rules_){
+            if(elapsed >= static_cast<std::int64_t>(rule.seconds)) time_ready = true;
+        }
+        if(!time_ready) return true;
+
+        std::unique_lock<std::mutex> lock;
+
+        if(execution_mutex) lock = std::unique_lock<std::mutex>(*execution_mutex);
+
+        const std::uint64_t records = aof_.appended_records();
+        bool due = false;
+
+        for(const SnapshotRule& rule : rules_){
+            if(elapsed >= static_cast<std::int64_t>(rule.seconds) &&
+               records - saved_records_ >= rule.changes) due = true;
+        }
+
+        if(!due) return true;
+
+        std::uint64_t offset;
+        if(!aof_.next_snapshot_offset(offset, error)) return false;
+
+        std::string data = persistence::encode_snapshot(database_, offset);
+        if(!aof_.append_snapshot_checkpoint(data, offset, error)) return false;
+
+        captured_records_ = records;
+        if(lock.owns_lock()) lock.unlock();
+
+        writer_error_.clear();
+        writer_finished_.store(false, std::memory_order_relaxed);
+
+        try {
+            writer_ = std::thread([this, data = std::move(data)]{
+                std::string error;
+                if(!persistence::save_snapshot_file(path_, data, error))
+                    writer_error_ = std::move(error);
+                writer_finished_.store(true, std::memory_order_release);
+            });
+
+        } 
+        catch(const std::system_error& failure){
+            std::cerr << "Snapshot writer start failed: " << failure.what() << '\n';
+            retry_after_ = std::chrono::steady_clock::now() +
+                           std::chrono::minutes(1);
+        }
+        return true;
+    }
+
+    void finish() { collect(true); }
 };
 
 // After assignment, only this worker thread reads or changes its client sockets.
@@ -463,9 +562,12 @@ public:
 
 // The main thread accepts clients.
 int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
-                      persistence::Aof& aof, std::uint16_t port, int io_threads) {
+                      persistence::Aof& aof, std::uint16_t port, int io_threads,
+                      const std::string& aof_path,
+                      const std::vector<SnapshotRule>& snapshot_rules) {
 
     DirectExecution direct_execution{database, aof, {}};
+    RuntimeSnapshots snapshots(aof_path, database, aof, snapshot_rules);
 
     std::vector<std::unique_ptr<IoWorker>> workers;
     workers.reserve(static_cast<std::size_t>(io_threads - 1));// one is main thread so that's why (io_threads - 1)
@@ -516,6 +618,13 @@ int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
             break;
         }
 
+        std::string snapshot_error;
+        if(!snapshots.poll(&direct_execution.mutex, snapshot_error)){
+            std::cerr << snapshot_error << '\n';
+            exit_status = 1;
+            break;
+        }
+
         for(int i = 0; i < ready; i++){
             
             if(stop_requested.load(std::memory_order_relaxed)) break;
@@ -557,6 +666,7 @@ int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
     stop_requested.store(true, std::memory_order_relaxed);
     for(auto& worker : workers) worker->wake();
     for(auto& worker : workers) worker->join();
+    snapshots.finish();
 
     if(direct_execution.failed.load(std::memory_order_relaxed)) exit_status = 1;
     return exit_status;
@@ -580,7 +690,8 @@ bool save_shutdown_snapshot(const std::string& aof_path, storage::Database& data
 }  // namespace
 
 int run_server(std::uint16_t port, const std::string& aof_path,
-               bool sync_every_second, int io_threads) {
+               bool sync_every_second, int io_threads,
+               const std::vector<SnapshotRule>& snapshot_rules) {
 
     storage::Database database;
     persistence::Aof aof(sync_every_second ? persistence::SyncPolicy::every_second
@@ -681,7 +792,8 @@ int run_server(std::uint16_t port, const std::string& aof_path,
 
     if(io_threads > 1){
         int exit_status = run_threaded_loop(listener, epoll_fd, database, aof,
-                                             port, io_threads);
+                                             port, io_threads, aof_path,
+                                             snapshot_rules);
         close(epoll_fd);
         close(listener);
         if(!aof.stop_and_sync(aof_error)){
@@ -696,6 +808,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
     }
 
     std::unordered_map<int, Client> clients;
+    RuntimeSnapshots snapshots(aof_path, database, aof, snapshot_rules);
     int exit_status = 0;
     bool aof_failed = false;
     std::cout << "Listening on 0.0.0.0:" << port << '\n';
@@ -723,9 +836,18 @@ int run_server(std::uint16_t port, const std::string& aof_path,
             break;
         }
 
+        std::string snapshot_error;
+        if(!snapshots.poll(nullptr, snapshot_error)){
+            std::cerr << snapshot_error << '\n';
+            exit_status = 1;
+            break;
+        }
+
         for (int i = 0; i < ready; i++) {
             if(stop_requested.load(std::memory_order_relaxed)) break;
+
             if(aof_failed) break;
+
             const epoll_event& ready_event = ready_events[static_cast<std::size_t>(i)];
             int socket = ready_event.data.fd;
 
@@ -835,6 +957,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
     close_clients(clients);
     close(epoll_fd);
     close(listener);
+    snapshots.finish();
     if(!aof.stop_and_sync(aof_error)){
         std::cerr << aof_error << '\n';
         exit_status = 1;

@@ -69,6 +69,8 @@ cmake --build build
 ./build/redis-server --port 6380 --aof build/data.aof
 # Or sync pending log writes approximately once per second:
 ./build/redis-server --port 6380 --aof build/data.aof --aof-fsync everysec
+# Or override the automatic snapshot rules for a short local test:
+./build/redis-server --port 6380 --aof build/data.aof --save 1:2
 # Or use the single-thread comparison mode:
 ./build/redis-server --port 6380 --io-threads 1
 ```
@@ -98,12 +100,19 @@ before acknowledging each logged write. A background sync can still delay a
 concurrent write to the same file. The log records a whole affected key after
 a write and does not compact old records, so large values and long-running
 workloads can make writes and startup slow.
-On a clean shutdown with `--aof`, the server also writes a snapshot to
-`<aof path>.snapshot`. Startup loads a valid snapshot, verifies its checkpoint
+With `--aof`, the server writes a snapshot to `<aof path>.snapshot` on a clean
+shutdown and while running after 1 hour with 1 logged write, 5 minutes with
+100 logged writes, or 1 minute with 10,000 logged writes. Each `--save`
+`seconds:changes` option replaces the default rules; repeat it to set multiple
+rules. Only one runtime snapshot is written at a time. Snapshot encoding and
+checkpoint sync briefly hold the command-execution mutex; the snapshot file is
+written by a background thread. A failed background save is reported and
+retried after at least one minute. Startup loads a valid snapshot, verifies its checkpoint
 record in the AOF, and replays only later records. If the snapshot is missing,
 invalid, or its checkpoint record does not match, startup replays the full AOF.
 Startup fails if the AOF ends before a valid snapshot's saved checkpoint. The AOF is
-not compacted yet, and snapshots are currently written only on clean shutdown.
+not compacted yet. The change thresholds count successfully appended AOF
+records, including any no-op command logged as a resulting key state.
 Future mutating commands must be added to the persistence command list. The log
 has no checksum, so corruption inside an otherwise valid record may go undetected.
 
