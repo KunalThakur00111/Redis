@@ -670,6 +670,7 @@ bool Aof::finish_rewrite(const std::string& aof_path, const std::string& rewrite
         error = "AOF rewrite open failed: " + std::string(std::strerror(errno));
         return false;
     }
+    
     if(lseek(new_fd, 0, SEEK_END) < 0){
         error = "AOF rewrite seek failed: " + std::string(std::strerror(errno));
         close(new_fd);
