@@ -3,7 +3,9 @@
 #include "../commands/command_handler.h"
 #include "../protocol/resp_parser.h"
 #include "../storage/database.h"
+#include "snapshot.h"// write_rewrite_files() encodes the snapshot that matches the rewritten AOF
 
+#include <algorithm>// std::min, used when copying the AOF tail in chunks
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -186,14 +188,19 @@ bool checkpoint_matches(int fd, std::uint64_t offset, std::string_view checksum_
 
 bool replay_record(const std::string& record, storage::Database& database,
                    std::string& error) {
+
     if(record.empty()){
 
         error = "AOF contains an empty record";
         return false;
     }
+    
     std::size_t offset = 0;
     while(offset < record.size()){
-        auto parsed = protocol::parse_request(record.substr(offset));
+        // Parse in place from offset. The old record.substr(offset) copied the rest of the
+        // record for every command, which is O(n^2) for a record with many commands. The
+        // rewritten AOF puts many commands in one record, so that copy would make restarts slow.
+        auto parsed = protocol::parse_request(record, offset);
         if(parsed.status != protocol::ParseStatus::complete){
             error = "AOF contains an invalid request";
             return false;
@@ -208,6 +215,144 @@ bool replay_record(const std::string& record, storage::Database& database,
     return true;
 }
 
+// ---- AOF shrinking helpers ----
+
+// Like append_command(), but for a command whose argument count is only known at
+// run time (for example RPUSH key e1 e2 ... eN while rewriting a list).
+void append_command_vector(std::string& output, const std::vector<std::string>& arguments) {
+    output += "*" + std::to_string(arguments.size()) + "\r\n";
+    for(const auto& argument : arguments){
+        output += "$" + std::to_string(argument.size()) + "\r\n";
+        output += argument;
+        output += "\r\n";
+    }
+}
+
+// The parser accepts at most 1024 arguments per command, so a big list, hash or set
+// is rewritten as several commands of at most this many arguments each.
+constexpr std::size_t max_rewrite_arguments = 1000;
+
+// A record is replayed as one unit, and must stay under max_record_size (64 MiB). We
+// close the current record once it passes 1 MiB, so even a huge key becomes many
+// moderate records instead of one giant one.
+constexpr std::size_t rewrite_record_target = 1024 * 1024;
+
+// Collects records in memory and writes them to the file in large chunks, so the
+// child makes a few big write() calls instead of one per key.
+struct RewriteWriter {
+    int fd;
+    std::string buffer;// framed records waiting to be written
+    std::string record;// commands of the record being built (not framed yet)
+    std::uint64_t bytes_written = 0;// file size so far; becomes the checkpoint position
+
+    // Frame the current record as [8-byte length][commands], the same format
+    // append_after_command() uses, and queue it.
+    bool close_record(std::string& error) {
+        if(record.empty()) return true;
+        char header[8];
+        encode_length(header, record.size());
+        buffer.append(header, sizeof(header));
+        buffer += record;
+        bytes_written += sizeof(header) + record.size();
+        record.clear();
+        if(buffer.size() >= rewrite_record_target) return flush(error);
+        return true;
+    }
+
+    // Call after each command: starts a new record once this one is big enough.
+    bool command_added(std::string& error) {
+        if(record.size() >= rewrite_record_target) return close_record(error);
+        return true;
+    }
+
+    bool flush(std::string& error) {
+        if(!write_all(fd, buffer.data(), buffer.size(), error)) return false;
+        buffer.clear();
+        return true;
+    }
+};
+
+// Emit the commands that recreate one key, e.g. for a list ["a","b"] with an expiry:
+//   DEL k, RPUSH k a b, PEXPIREAT k <ms>
+// DEL first is not needed in a fresh file, but keeps the record correct even if it is
+// replayed on top of existing data, the same reason snapshot_keys() starts with DEL.
+bool rewrite_key(RewriteWriter& writer, const std::string& key, const storage::Entry& entry,
+                 std::string& error) {
+                    
+    append_command(writer.record, {"DEL", key});
+
+    // Adds "NAME key" and then the elements, at most max_rewrite_arguments per command.
+    // per_item is 1 for list/set members and 2 for hash field+value pairs.
+    auto emit_batches = [&](const char* name, const std::vector<std::string>& items,
+                            std::size_t per_item) -> bool {
+        std::vector<std::string> arguments{name, key};
+        for(std::size_t i = 0; i < items.size(); i++){
+            arguments.push_back(items[i]);
+            // only cut the command on an item boundary, never between a field and its value
+            const bool item_done = (i + 1) % per_item == 0;
+            if(item_done && arguments.size() >= max_rewrite_arguments){
+                append_command_vector(writer.record, arguments);
+                if(!writer.command_added(error)) return false;
+                arguments.resize(2);// keep NAME and key for the next batch
+            }
+        }
+        if(arguments.size() > 2){
+            append_command_vector(writer.record, arguments);
+            if(!writer.command_added(error)) return false;
+        }
+        return true;
+    };
+
+    if(const auto* value = std::get_if<std::string>(&entry.value)){
+        append_command(writer.record, {"SET", key, *value});
+    }
+    else if(const auto* list = std::get_if<std::deque<std::string>>(&entry.value)){
+        // RPUSH keeps the original order: element 0 is pushed first, so it ends up at the head.
+        if(!emit_batches("RPUSH", std::vector<std::string>(list->begin(), list->end()), 1)) return false;
+    }
+    else if(const auto* hash = std::get_if<storage::Hash>(&entry.value)){
+        std::vector<std::string> pairs;
+        pairs.reserve(hash->size() * 2);
+        for(const auto& field : *hash){
+            pairs.push_back(field.first);
+            pairs.push_back(field.second);
+        }
+        if(!emit_batches("HSET", pairs, 2)) return false;
+    }
+    else if(const auto* set = std::get_if<storage::Set>(&entry.value)){
+        if(!emit_batches("SADD", std::vector<std::string>(set->begin(), set->end()), 1)) return false;
+    }
+
+    if(entry.expires_at_ms){
+        // An absolute time, so replaying it later still expires the key at the same moment.
+        append_command(writer.record, {"PEXPIREAT", key, std::to_string(*entry.expires_at_ms)});
+    }
+    // One record per key (or several for a very big key, via command_added()).
+    return writer.close_record(error);
+}
+
+// Make a rename() inside a directory survive a power cut: rename() changes the
+// directory, and only fsync() on the directory itself persists that change.
+bool sync_parent_directory(const std::string& path, std::string& error) {
+    const std::size_t slash = path.find_last_of('/');
+    const std::string directory = slash == std::string::npos ? "." :
+                                  slash == 0 ? "/" : path.substr(0, slash);
+
+    const int directory_fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if(directory_fd < 0){
+        error = "AOF directory open failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    const int result = fsync(directory_fd);
+    const int saved_errno = errno;
+    close(directory_fd);
+    if(result < 0){
+        error = "AOF directory sync failed: " + std::string(std::strerror(saved_errno));
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 Aof::~Aof() {
@@ -215,10 +360,19 @@ Aof::~Aof() {
         std::string ignored_error;
         stop_and_sync(ignored_error);
     }
+    if(fd_ >= 0 && !pending_.empty()){// last chance for buffered records (always mode has no sync thread)
+        std::string ignored_error;
+        flush_pending(ignored_error);
+    }
     if(fd_ >= 0) close(fd_);
 }
 
 bool Aof::stop_and_sync(std::string& error) {
+    // Buffered records must reach the file before the final sync below. All workers
+    // have stopped by now, so no lock is needed. On failure we still stop and join the
+    // sync thread below: destroying a std::thread that was never joined calls std::terminate.
+    std::string flush_error;
+    const bool flushed = fd_ < 0 || flush_pending(flush_error);
     if(sync_thread_.joinable()){
         {
             std::lock_guard<std::mutex> lock(sync_mutex_);
@@ -226,6 +380,10 @@ bool Aof::stop_and_sync(std::string& error) {
         }
         sync_cv_.notify_one();
         sync_thread_.join();
+    }
+    if(!flushed){
+        error = flush_error;
+        return false;
     }
     return check_sync_error(error);
 }
@@ -277,7 +435,7 @@ bool Aof::open_and_replay(const std::string& path, storage::Database& database,
         }
         if(header_size == 0) break;
         if(header_size != static_cast<ssize_t>(sizeof(header))){
-            if(ftruncate(fd_, complete_end) < 0){
+            if(ftruncate(fd_, complete_end) < 0){// cutting off everything after complete_end
                 error = "AOF truncation failed: " + std::string(std::strerror(errno));
                 return false;
             }
@@ -341,9 +499,26 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
     char header[8];
     encode_length(header, record.size());
 
-    if(!write_all(fd_, header, sizeof(header), error) ||
-       !write_all(fd_, record.data(), record.size(), error)) return false;
+    /*
+    Buffer the record instead of writing it now. Before this change every write
+    command made its own write() system call (and in always mode its own fdatasync)
+    while holding the database lock, so all other clients waited for the kernel.
+    Now 50 SETs in one event-loop round cost 50 string appends here and ONE write()
+    (plus at most one fdatasync) in flush_pending(). The write()/sync code that was
+    here moved there unchanged.
+    */
+    pending_.append(header, sizeof(header));
+    pending_ += record;
     appended_records_++;
+    return true;
+}
+
+bool Aof::flush_pending(std::string& error) {
+    if(pending_.empty()) return check_sync_error(error);
+
+    // One system call for every record buffered since the last flush.
+    if(!write_all(fd_, pending_.data(), pending_.size(), error)) return false;
+    pending_.clear();// clear() keeps the capacity, so the next round reuses the memory
 
     if(sync_policy_ == SyncPolicy::every_second){
         {
@@ -354,10 +529,14 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
             dirty_ = true;
             write_generation_++;
         }// here '}' unlocks the lock 
+        // notify once per flush now, not once per command
         sync_cv_.notify_one();// wakes the condition variable 
         return check_sync_error(error);
     }
 
+    // always: one fdatasync covers every record of this round. This is "group commit":
+    // the guarantee is the same (no reply before its record is on disk), but the cost of
+    // the slow disk flush is shared by all the commands in the batch.
     if(sync_file(fd_) < 0){
         error = "AOF sync failed: " + std::string(std::strerror(errno));
         return false;
@@ -365,7 +544,7 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
     return true;
 }
 
-bool Aof::current_offset(std::uint64_t& offset, std::string& error) const {
+bool Aof::current_offset(std::uint64_t& offset, std::string& error) const {// it returns the file's current position
     if(fd_ < 0){
         error = "AOF is not open";
         return false;
@@ -459,6 +638,172 @@ void Aof::sync_loop() {
             next_sync_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         }
     }
+}
+
+bool Aof::finish_rewrite(const std::string& aof_path, const std::string& rewrite_path,
+                         std::uint64_t rewrite_start,
+                         const std::string& next_snapshot_path,
+                         const std::string& snapshot_path, std::string& error) {
+    /*
+    Why the tail copy is needed: the child's file only knows the database as it was
+    at fork time (AOF offset rewrite_start). While the child worked, clients kept
+    writing, and those records went to the OLD file after rewrite_start. If we
+    switched files without copying them, those writes would be lost.
+
+    The caller holds the database lock, so no new record can be appended while we
+    copy and switch: the old file's end is final for the duration of this call.
+    */
+    // Buffered records belong to the old file's tail too: write them first so the
+    // copy below includes them.
+    if(!flush_pending(error)) return false;
+    std::uint64_t old_end;
+    if(!current_offset(old_end, error)) return false;
+    if(rewrite_start > old_end){
+        error = "AOF rewrite start is past the end of the AOF";
+        return false;
+    }
+
+    // Open the new file before renaming it. If opening failed after the rename, the
+    // name would already point to the new file while fd_ still wrote to the old one.
+    const int new_fd = open(rewrite_path.c_str(), O_RDWR | O_CLOEXEC);
+    if(new_fd < 0){
+        error = "AOF rewrite open failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    if(lseek(new_fd, 0, SEEK_END) < 0){
+        error = "AOF rewrite seek failed: " + std::string(std::strerror(errno));
+        close(new_fd);
+        return false;
+    }
+
+    // Copy the tail [rewrite_start, old_end) in 64 KiB chunks. pread() reads at an
+    // explicit offset, so it does not move fd_'s write position.
+    std::string chunk(64 * 1024, '\0');
+    std::uint64_t position = rewrite_start;
+    while(position < old_end){
+        const std::size_t wanted = static_cast<std::size_t>(
+            std::min<std::uint64_t>(chunk.size(), old_end - position));
+        const ssize_t received = pread(fd_, chunk.data(), wanted, static_cast<off_t>(position));
+        if(received < 0 && errno == EINTR) continue;
+        if(received <= 0){
+            error = "AOF tail read failed";
+            close(new_fd);
+            return false;
+        }
+        if(!write_all(new_fd, chunk.data(), static_cast<std::size_t>(received), error)){
+            close(new_fd);
+            return false;
+        }
+        position += static_cast<std::uint64_t>(received);
+    }
+
+    // The new file must be fully on disk BEFORE its name replaces the old file.
+    if(sync_file(new_fd) < 0){
+        error = "AOF rewrite sync failed: " + std::string(std::strerror(errno));
+        close(new_fd);
+        return false;
+    }
+
+    /*
+    Order of the two renames (this is what makes a crash at any moment safe):
+      1. AOF first. The new AOF is self-contained (it starts with commands that rebuild
+         every key), so on its own it can recover everything. If we crash right after
+         this rename, startup finds the OLD snapshot, its checkpoint does not match the
+         new AOF, and open_and_replay() falls back to replaying the whole new AOF.
+      2. Snapshot second. Now the fast path works again: load the snapshot, then
+         replay only the records after its checkpoint.
+    The other order would be unsafe: a new snapshot with the old AOF could point at
+    an offset that means something else in the old file.
+    */
+    if(rename(rewrite_path.c_str(), aof_path.c_str()) < 0){
+        error = "AOF rewrite rename failed: " + std::string(std::strerror(errno));
+        close(new_fd);
+        return false;
+    }
+    if(!sync_parent_directory(aof_path, error)){
+        close(new_fd);
+        return false;
+    }
+
+    /*
+    Switch fd_ to the new file. dup2(new_fd, fd_) makes the descriptor NUMBER fd_
+    refer to the new file, in one atomic step. We keep the same number on purpose:
+    the every-second sync thread reads fd_ without holding our database lock, so it
+    always sees a valid descriptor (old file before this line, new file after). The
+    old file has already lost its name, and the kernel frees it once the last
+    descriptor to it closes, which dup2() does here.
+    */
+    if(dup2(new_fd, fd_) < 0){
+        error = "AOF descriptor switch failed: " + std::string(std::strerror(errno));
+        close(new_fd);
+        return false;
+    }
+    close(new_fd);// fd_ now refers to the same open file; this extra number is not needed
+    if(lseek(fd_, 0, SEEK_END) < 0){// future appends continue after the copied tail
+        error = "AOF seek failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+
+    // Step 2 of the order above. If this fails, recovery is still correct (slow path),
+    // so the AOF switch stays done.
+    if(rename(next_snapshot_path.c_str(), snapshot_path.c_str()) < 0){
+        error = "Snapshot rename failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    return sync_parent_directory(snapshot_path, error);
+}
+
+bool write_rewrite_files(const storage::Database& database, const std::string& rewrite_path,
+                         const std::string& next_snapshot_path, std::string& error) {
+    // O_TRUNC: a leftover file from an earlier failed rewrite is simply overwritten.
+    const int fd = open(rewrite_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if(fd < 0){
+        error = "AOF rewrite create failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    RewriteWriter writer{fd, {}, {}};
+
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // Part 1: commands that rebuild every live key. Expired keys are skipped, which
+    // is one of the ways the new file ends up smaller than the old one.
+    for(const auto& item : database.values){
+        if(item.second.expires_at_ms && *item.second.expires_at_ms <= now_ms) continue;
+        if(!rewrite_key(writer, item.first, item.second, error)){
+            close(fd);
+            return false;
+        }
+    }
+
+    /*
+    Part 2: the checkpoint record that pairs this file with its snapshot. The
+    snapshot stores "the AOF offset right after my checkpoint", and the checkpoint
+    stores the snapshot's checksum. The checkpoint frame has a fixed size, so we
+    know that offset before encoding: base size + checkpoint frame size.
+    */
+    const std::uint64_t snapshot_offset = writer.bytes_written + checkpoint_frame_size();
+    const std::string snapshot = encode_snapshot(database, snapshot_offset);
+    const std::string checkpoint = checkpoint_record(
+        std::string_view(snapshot).substr(snapshot.size() - 4));// last 4 bytes = checksum
+    writer.record = checkpoint;
+    if(!writer.close_record(error) || !writer.flush(error)){
+        close(fd);
+        return false;
+    }
+    if(sync_file(fd) < 0){
+        error = "AOF rewrite sync failed: " + std::string(std::strerror(errno));
+        close(fd);
+        return false;
+    }
+    if(close(fd) < 0){
+        error = "AOF rewrite close failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+
+    // The snapshot goes to a staging name; the parent renames it into place only
+    // after the new AOF is in place (see the order in finish_rewrite()).
+    return save_snapshot_file(next_snapshot_path, snapshot, error);
 }
 
 }  // namespace persistence

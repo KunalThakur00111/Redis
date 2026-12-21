@@ -27,6 +27,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/wait.h>// waitpid() and WIFEXITED, to check on the snapshot child process
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -55,6 +56,8 @@ struct Client {
     bool read_closed = false;// client have nothing to send, in that case this is used( after clearing output buffer, close socket)
     bool closed_after_reply = false;// client send the invalid arguments, after replying close this socket
     std::uint32_t watched_events = EPOLLIN;
+    bool awaiting_flush = false;// got new replies this round; they may only be sent after the
+    //                             AOF records of this round are flushed (see send_after_flush())
 };
 
 // Put a socket in nonblocking mode so accept/recv/send never wait for data.
@@ -174,6 +177,25 @@ bool update_client_events(int epoll_fd, Client& client) {
     return true;
 }
 
+/*
+Called at the end of an event-loop round, after Aof::flush_pending(), for every
+client that got new replies in that round. Returns true if the client must be removed.
+
+Two things happen here:
+  1. The replies were held back during the round, because the AOF records behind them
+     were only in memory. Now they are in the file, so the replies may go out.
+  2. We send them right away instead of waiting for the next epoll_wait() to report
+     EPOLLOUT. The socket is almost always writable, so this usually empties the
+     output buffer at once, and update_client_events() never needs to add EPOLLOUT.
+     That saves two epoll_ctl() calls and one loop round per request.
+*/
+bool send_after_flush(int epoll_fd, Client& client) {
+    client.awaiting_flush = false;
+    if(!send_pending(client)) return true;
+    if((client.read_closed || client.closed_after_reply) && client.output.empty()) return true;
+    return !update_client_events(epoll_fd, client);// EPOLLOUT only if the kernel buffer was full
+}
+
 // Close all client sockets when the event loop stops.
 void close_clients(const std::unordered_map<int, Client>& clients) {
     for (const auto& entry : clients) {
@@ -211,46 +233,95 @@ struct DirectExecution {// every worker share this
     std::atomic<bool> failed{false};// a worker raise when something fatal happens( aof write failure or epoll failure )
 };
 
+/*
+Periodic snapshots that also shrink the AOF (like Redis BGSAVE + BGREWRITEAOF).
+
+Earlier, encode_snapshot() ran here while holding the database mutex, so every
+client waited until the whole database was encoded (about 1.6 s for 1M keys).
+Now we fork() instead:
+
+  1. Parent, under the lock: remember where the AOF ends (rewrite_start_), then
+     fork(). fork() copies only the page table, not the data, so this pause takes
+     milliseconds. Then unlock: clients continue right away.
+  2. Child: its memory is a copy-on-write view frozen at the fork moment. It writes
+     a new, small AOF that rebuilds that state, and the matching snapshot
+     (persistence::write_rewrite_files), then exits.
+  3. Parent, later, in poll(): waitpid(WNOHANG) tells us the child has finished.
+     Under the lock, Aof::finish_rewrite() appends the records written since the
+     fork and swaps the new AOF and snapshot into place.
+*/
 class RuntimeSnapshots {
-    std::string path_;
+    std::string path_;// final snapshot file: <aof>.snapshot
+    std::string aof_path_;// the live AOF file
+    std::string rewrite_path_;// the child's new AOF, before it is renamed over aof_path_
+    std::string next_snapshot_path_;// the child's new snapshot, before it is renamed over path_
     storage::Database& database_;
     persistence::Aof& aof_;
     const std::vector<SnapshotRule>& rules_;
-    std::thread writer_;
-    std::atomic<bool> writer_finished_{false};
-    std::string writer_error_;
+    pid_t child_ = -1;// process id of the running child, or -1 when none is running
+    std::uint64_t rewrite_start_ = 0;// AOF offset at fork time: records after it are copied by the parent
     std::uint64_t saved_records_ = 0;
     std::uint64_t captured_records_ = 0;
     std::chrono::steady_clock::time_point last_snapshot_ =
         std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point captured_at_{};// fork time; becomes last_snapshot_ on success
     std::chrono::steady_clock::time_point retry_after_{};
 
-    void collect(bool wait) {
-        if(!writer_.joinable() ||
-           (!wait && !writer_finished_.load(std::memory_order_acquire))) return;
-        writer_.join();
-        if(writer_error_.empty()){
-            saved_records_ = captured_records_;
-            last_snapshot_ = std::chrono::steady_clock::now();
-        } else {
-            std::cerr << writer_error_ << '\n';
-            retry_after_ = std::chrono::steady_clock::now() +
-                           std::chrono::minutes(1);
-            writer_error_.clear();
+    void remove_partial_files() {
+        unlink(rewrite_path_.c_str());
+        unlink(next_snapshot_path_.c_str());
+    }
+
+    // Check on the child. wait = false: return at once if it is still running
+    // (WNOHANG). wait = true: block until it exits (used at shutdown).
+    // Returns false only for a fatal AOF error, which stops the server.
+    bool collect(bool wait, std::mutex* execution_mutex, std::string& error) {
+        if(child_ < 0) return true;
+
+        int status = 0;
+        pid_t result;
+        do {
+            result = waitpid(child_, &status, wait ? 0 : WNOHANG);
+        } while(result < 0 && errno == EINTR);
+        if(result == 0) return true;// still running; check again on the next loop turn
+        child_ = -1;// it has exited, and waitpid() has removed its process-table entry
+
+        const bool child_ok = result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if(!child_ok){
+            std::cerr << "Background snapshot child failed\n";
+            remove_partial_files();
+            retry_after_ = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+            return true;// the old AOF and old snapshot are untouched, so nothing is lost
         }
+
+        // The lock keeps workers from appending while the tail is copied and the file switched.
+        std::unique_lock<std::mutex> lock;
+        if(execution_mutex) lock = std::unique_lock<std::mutex>(*execution_mutex);
+        if(!aof_.finish_rewrite(aof_path_, rewrite_path_, rewrite_start_,
+                                next_snapshot_path_, path_, error)) return false;
+
+        saved_records_ = captured_records_;
+        last_snapshot_ = captured_at_;// the data is from fork time, so time the next snapshot from then
+        return true;
     }
 
 public:
     RuntimeSnapshots(const std::string& aof_path, storage::Database& database,
                      persistence::Aof& aof, const std::vector<SnapshotRule>& rules)
         : path_(aof_path.empty() ? "" : aof_path + ".snapshot"),
+          aof_path_(aof_path),
+          rewrite_path_(aof_path + ".rewrite.tmp"),
+          next_snapshot_path_(aof_path + ".snapshot.next"),
           database_(database), aof_(aof), rules_(rules) {}
 
-    ~RuntimeSnapshots() { finish(); }
+    ~RuntimeSnapshots() {
+        std::string ignored_error;
+        finish(nullptr, ignored_error);
+    }
 
     bool poll(std::mutex* execution_mutex, std::string& error) {
-        collect(false);
-        if(path_.empty() || writer_.joinable()) return true;
+        if(!collect(false, execution_mutex, error)) return false;
+        if(path_.empty() || child_ >= 0) return true;// no AOF, or a child is already working
 
         const auto now = std::chrono::steady_clock::now();
         if(now < retry_after_) return true;
@@ -276,36 +347,54 @@ public:
 
         if(!due) return true;
 
-        std::uint64_t offset;
-        if(!aof_.next_snapshot_offset(offset, error)) return false;
+        // Records still buffered in memory are part of the database the child will see,
+        // so write them first: then the file offset below really marks "everything before
+        // the fork".
+        if(!aof_.flush_pending(error)) return false;
 
-        std::string data = persistence::encode_snapshot(database_, offset);
-        if(!aof_.append_snapshot_checkpoint(data, offset, error)) return false;
+        // Everything up to this offset will be inside the child's files; records
+        // appended after it are copied over by the parent in finish_rewrite().
+        if(!aof_.current_offset(rewrite_start_, error)) return false;
 
-        captured_records_ = records;
-        if(lock.owns_lock()) lock.unlock();
-
-        writer_error_.clear();
-        writer_finished_.store(false, std::memory_order_relaxed);
-
-        try {
-            writer_ = std::thread([this, data = std::move(data)]{
-                std::string error;
-                if(!persistence::save_snapshot_file(path_, data, error))
-                    writer_error_ = std::move(error);
-                writer_finished_.store(true, std::memory_order_release);
-            });
-
-        } 
-        catch(const std::system_error& failure){
-            std::cerr << "Snapshot writer start failed: " << failure.what() << '\n';
-            retry_after_ = std::chrono::steady_clock::now() +
-                           std::chrono::minutes(1);
+        /*
+        fork() returns twice: 0 in the child, the child's pid in the parent.
+        We hold the database lock here, so no worker is halfway through changing a
+        map: the child's frozen copy is consistent.
+        Only this thread exists in the child. Other threads' locks may be copied in a
+        locked state with no owner, so the child must not touch them (the AOF sync
+        mutex, std::cerr). It only reads the database and writes its own files.
+        */
+        const pid_t pid = fork();
+        if(pid == 0){
+            std::string child_error;
+            const bool ok = persistence::write_rewrite_files(
+                database_, rewrite_path_, next_snapshot_path_, child_error);
+            if(!ok){
+                // write() to stderr directly instead of std::cerr (see the note above).
+                const std::string message = child_error + "\n";
+                const ssize_t ignored = write(STDERR_FILENO, message.data(), message.size());
+                (void)ignored;
+            }
+            // _exit(), not exit() or return: skip destructors and atexit handlers, which
+            // belong to the parent (they would join threads that do not exist here).
+            _exit(ok ? 0 : 1);
         }
-        return true;
+        if(pid < 0){
+            std::cerr << "Snapshot fork failed: " << errno << '\n';
+            retry_after_ = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+            return true;
+        }
+
+        child_ = pid;
+        captured_records_ = records;
+        captured_at_ = now;
+        return true;// lock is released here; clients continue while the child works
     }
 
-    void finish() { collect(true); }
+    // Wait for a running child and finish its rewrite. Call only after workers stopped.
+    bool finish(std::mutex* execution_mutex, std::string& error) {
+        return collect(true, execution_mutex, error);
+    }
 };
 
 // After assignment, only this worker thread reads or changes its client sockets.
@@ -317,6 +406,7 @@ class IoWorker {
     std::mutex inbox_mutex_;// protects its connection inbox
     std::deque<int> connections_;// new socket assigned by main
     std::unordered_map<int, Client> clients_;// it's currently owned client records
+    std::vector<int> waiting_clients_;// sockets with replies held until this round's AOF flush
 
     void remove_client(int socket) {
         epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket, nullptr);
@@ -386,6 +476,7 @@ class IoWorker {
         if(it == clients_.end()) return true;
         Client& client = it->second;
         bool remove = (events & EPOLLERR) != 0;
+        const std::size_t output_before = client.output.size();// to notice new replies below
 
         if(!remove && !client.read_closed &&
            !client.closed_after_reply && (events & (EPOLLIN | EPOLLHUP)) != 0){
@@ -428,16 +519,55 @@ class IoWorker {
             }
         }
 
-        if(!remove && (events & EPOLLOUT) != 0) remove = !send_pending(client);
+        // New replies this round: hold them (and everything queued before them, to keep
+        // the order) until the end of the round, when flush_and_send() writes the AOF first.
+        if(!remove && client.output.size() > output_before && !client.awaiting_flush){
+            client.awaiting_flush = true;
+            waiting_clients_.push_back(socket);
+        }
+
+        if(!remove && !client.awaiting_flush && (events & EPOLLOUT) != 0) remove = !send_pending(client);
 
         if((client.read_closed || client.closed_after_reply) &&
            client.output.empty()) remove = true;
 
-        if(!remove) remove = !update_client_events(epoll_fd_, client);
+        // A waiting client is sent to and re-registered in flush_and_send(); doing it here
+        // too would add EPOLLOUT now and remove it again a moment later.
+        if(!remove && !client.awaiting_flush) remove = !update_client_events(epoll_fd_, client);
 
         if(remove) remove_client(socket);
 
         return !direct_execution_.failed.load(std::memory_order_relaxed);
+    }
+
+    /*
+    End of an event-loop round: one AOF flush for all the commands this worker ran in
+    the round, then send the replies that were waiting for it.
+    The flush takes the database lock because Aof::pending_ is shared by all workers.
+    If another worker already flushed our records, pending_ is simply empty: those
+    records are in the file, so our replies are safe to send either way.
+    */
+    bool flush_and_send() {
+        if(waiting_clients_.empty()) return true;
+
+        if(direct_execution_.aof.enabled()){
+            std::string aof_error;
+            std::lock_guard<std::mutex> lock(direct_execution_.mutex);
+            if(!direct_execution_.aof.flush_pending(aof_error)){
+                std::cerr << aof_error << '\n';
+                direct_execution_.failed.store(true, std::memory_order_relaxed);
+                stop_requested.store(true, std::memory_order_relaxed);
+                return false;
+            }
+        }
+
+        for(int socket : waiting_clients_){
+            auto it = clients_.find(socket);
+            if(it == clients_.end()) continue;// removed later in the same round
+            if(send_after_flush(epoll_fd_, it->second)) remove_client(socket);
+        }
+        waiting_clients_.clear();
+        return true;
     }
 
     bool process_inbox() {// main has send something to this worker
@@ -495,6 +625,10 @@ class IoWorker {
                     break;
                 }
             }
+
+            // Every ready client of this round has been handled: flush the AOF once and
+            // send the replies that waited for it.
+            if(!flush_and_send()) break;
 
             if(stop_requested.load(std::memory_order_relaxed)) break;
         }
@@ -666,7 +800,14 @@ int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
     stop_requested.store(true, std::memory_order_relaxed);
     for(auto& worker : workers) worker->wake();
     for(auto& worker : workers) worker->join();
-    snapshots.finish();
+    {
+        // Workers have stopped, so no lock is needed while the child's rewrite is finished.
+        std::string snapshot_error;
+        if(!snapshots.finish(nullptr, snapshot_error)){
+            std::cerr << snapshot_error << '\n';
+            exit_status = 1;
+        }
+    }
 
     if(direct_execution.failed.load(std::memory_order_relaxed)) exit_status = 1;
     return exit_status;
@@ -712,6 +853,12 @@ int run_server(std::uint16_t port, const std::string& aof_path,
     std::string snapshot_data;
     std::uint64_t snapshot_offset = 0;
     if(!aof_path.empty()){
+        // A crash while a snapshot child was working can leave its unfinished files.
+        // They are never needed for recovery: until finish_rewrite() renames them,
+        // the old AOF and old snapshot are still complete. So delete them.
+        unlink((aof_path + ".rewrite.tmp").c_str());
+        unlink((aof_path + ".snapshot.next").c_str());
+
         bool snapshot_found = false;
         if(!persistence::load_snapshot_file(aof_path + ".snapshot", snapshot_data,
                                             snapshot_found, aof_error)){
@@ -808,6 +955,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
     }
 
     std::unordered_map<int, Client> clients;
+    std::vector<int> waiting_clients;// sockets with replies held until this round's AOF flush
     RuntimeSnapshots snapshots(aof_path, database, aof, snapshot_rules);
     int exit_status = 0;
     bool aof_failed = false;
@@ -890,6 +1038,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
             }
             Client& client = it->second;
             bool remove = (ready_event.events & EPOLLERR) != 0;
+            const std::size_t output_before = client.output.size();// to notice new replies below
 
             if (!remove && !client.read_closed &&
                 (ready_event.events & (EPOLLIN | EPOLLHUP)) != 0 && !client.closed_after_reply) {
@@ -928,7 +1077,13 @@ int run_server(std::uint16_t port, const std::string& aof_path,
                 }
             }
 
-            if (!remove && (ready_event.events & EPOLLOUT) != 0) {
+            // Same as in IoWorker::handle_client_event(): new replies wait for the AOF
+            // flush at the end of this round.
+            if (!remove && client.output.size() > output_before && !client.awaiting_flush) {
+                client.awaiting_flush = true;
+                waiting_clients.push_back(socket);
+            }
+            if (!remove && !client.awaiting_flush && (ready_event.events & EPOLLOUT) != 0) {
                 remove = !send_pending(client);
             }
             if (client.read_closed && client.output.empty()) {
@@ -937,7 +1092,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
             if(client.closed_after_reply && client.output.empty()){
                 remove = true;
             }
-            if (!remove) {
+            if (!remove && !client.awaiting_flush) {
                 remove = !update_client_events(epoll_fd, client);
             }
             if (remove) {
@@ -947,6 +1102,27 @@ int run_server(std::uint16_t port, const std::string& aof_path,
                 clients.erase(it);
             }
         }
+
+        // End of the round: one AOF write (and at most one fdatasync) for every command
+        // of this round, then the held replies go out. No lock: this mode has one thread.
+        if(!aof_failed && aof.enabled() && !waiting_clients.empty() &&
+           !aof.flush_pending(aof_error)){
+            std::cerr << aof_error << '\n';
+            aof_failed = true;
+        }
+        if(!aof_failed){
+            for(int socket : waiting_clients){
+                auto waiting = clients.find(socket);
+                if(waiting == clients.end()) continue;// removed earlier in this round
+                if(send_after_flush(epoll_fd, waiting->second)){
+                    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, socket, nullptr);
+                    close(socket);
+                    clients.erase(waiting);
+                }
+            }
+        }
+        waiting_clients.clear();
+
         if(aof_failed){
             exit_status = 1;
             break;
@@ -957,7 +1133,13 @@ int run_server(std::uint16_t port, const std::string& aof_path,
     close_clients(clients);
     close(epoll_fd);
     close(listener);
-    snapshots.finish();
+    {
+        std::string snapshot_error;
+        if(!snapshots.finish(nullptr, snapshot_error)){
+            std::cerr << snapshot_error << '\n';
+            exit_status = 1;
+        }
+    }
     if(!aof.stop_and_sync(aof_error)){
         std::cerr << aof_error << '\n';
         exit_status = 1;

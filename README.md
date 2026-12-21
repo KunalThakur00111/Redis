@@ -96,22 +96,30 @@ The default `--aof-fsync everysec` acknowledges after writing the record
 and syncs pending writes approximately once per second in a background thread.
 It reduces per-write latency but can lose recent acknowledged writes after an
 operating-system crash or power failure. `--aof-fsync always` calls `fdatasync`
-before acknowledging each logged write. A background sync can still delay a
+before acknowledging each logged write. Records are buffered in memory and
+written with one `write()` (and, with `always`, one `fdatasync`) per event-loop
+round; replies from that round are held until then and sent right after, so no
+write is acknowledged before it is in the file. A background sync can still delay a
 concurrent write to the same file. The log records a whole affected key after
-a write and does not compact old records, so large values and long-running
-workloads can make writes and startup slow.
+a write. Old records are compacted by each runtime snapshot (below), but a
+large value is still logged whole on every write to it.
 With `--aof`, the server writes a snapshot to `<aof path>.snapshot` on a clean
 shutdown and while running after 1 hour with 1 logged write, 5 minutes with
 100 logged writes, or 1 minute with 10,000 logged writes. Each `--save`
 `seconds:changes` option replaces the default rules; repeat it to set multiple
-rules. Only one runtime snapshot is written at a time. Snapshot encoding and
-checkpoint sync briefly hold the command-execution mutex; the snapshot file is
-written by a background thread. A failed background save is reported and
-retried after at least one minute. Startup loads a valid snapshot, verifies its checkpoint
+rules. Only one runtime snapshot is written at a time. The server `fork()`s a
+child process, which sees a copy-on-write view of the database frozen at that
+moment, so the command-execution mutex is held only for the `fork()` call. The
+child writes a new, smaller AOF (`<aof path>.rewrite.tmp`) that rebuilds every
+live key, followed by a checkpoint, plus the matching snapshot
+(`<aof path>.snapshot.next`). When it exits, the server appends the records
+logged since the fork, renames the new AOF over the old one, and then renames
+the snapshot into place. The new AOF can recover everything on its own, so a
+crash between the two renames is safe. A failed background save is reported and
+retried after at least one minute; leftover temporary files are deleted at startup. Startup loads a valid snapshot, verifies its checkpoint
 record in the AOF, and replays only later records. If the snapshot is missing,
 invalid, or its checkpoint record does not match, startup replays the full AOF.
-Startup fails if the AOF ends before a valid snapshot's saved checkpoint. The AOF is
-not compacted yet. The change thresholds count successfully appended AOF
+Startup fails if the AOF ends before a valid snapshot's saved checkpoint. The change thresholds count successfully appended AOF
 records, including any no-op command logged as a resulting key state.
 Future mutating commands must be added to the persistence command list. The log
 has no checksum, so corruption inside an otherwise valid record may go undetected.

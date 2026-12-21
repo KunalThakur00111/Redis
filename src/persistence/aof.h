@@ -28,6 +28,8 @@ class Aof {
         std::uint64_t write_generation_ = 0;// a counter increased after each complete AOF record is written. it identifies weather
         //                                     new record arrives during the sync
         std::uint64_t appended_records_ = 0;
+        std::string pending_;// framed records appended by commands but not yet written to fd_.
+        //                      flush_pending() writes them all with one write() call.
 
         std::mutex sync_mutex_;// protect the field shared by event loop and worker
         std::condition_variable sync_cv_;// let the worker sleep and lets a write or shutdown wake it
@@ -40,6 +42,7 @@ class Aof {
     public:
         explicit Aof(SyncPolicy sync_policy = SyncPolicy::every_second)
             : sync_policy_(sync_policy) {}
+
         ~Aof();
         Aof(const Aof&) = delete;
         Aof& operator=(const Aof&) = delete;
@@ -62,6 +65,39 @@ class Aof {
         bool check_sync_error(std::string& error);
         bool stop_and_sync(std::string& error);
 
+        // true when the server was started with --aof (only then is there anything to flush).
+        bool enabled() const { return fd_ >= 0; }
+
+        /*
+        Write every buffered record with one write() call, then apply the sync policy
+        once: fdatasync now (always), or wake the sync thread (everysec).
+        The event loop calls this once per round, BEFORE sending the replies produced
+        in that round, so a client never sees "+OK" for a write that is not in the file
+        yet. Callers must hold the database lock (in threaded mode), like for appends.
+        */
+       
+        bool flush_pending(std::string& error);
+
+        // AOF shrinking, step 3 (runs in the parent, under the database lock, after
+        // the forked child succeeded). The child already wrote rewrite_path: a small
+        // AOF that rebuilds the database as it was at fork time. This copies the
+        // records the parent appended since then (old file bytes from rewrite_start
+        // to the end) onto that file, renames it over aof_path, and makes fd_ point
+        // at it. Then it renames next_snapshot_path over snapshot_path.
+        bool finish_rewrite(const std::string& aof_path, const std::string& rewrite_path,
+                            std::uint64_t rewrite_start,
+                            const std::string& next_snapshot_path,
+                            const std::string& snapshot_path, std::string& error);
+
 };
+
+// AOF shrinking, step 2 (runs in the forked child). Writes rewrite_path as a new,
+// self-contained AOF: the commands that rebuild every live key, then a snapshot
+// checkpoint record. It also saves the matching snapshot to next_snapshot_path,
+// whose AOF offset points just after that checkpoint. The child's memory is a
+// frozen copy-on-write view of the parent's database at fork time, so nothing
+// changes while this reads it and no lock is needed.
+bool write_rewrite_files(const storage::Database& database, const std::string& rewrite_path,
+                         const std::string& next_snapshot_path, std::string& error);
 
 }  // namespace persistence

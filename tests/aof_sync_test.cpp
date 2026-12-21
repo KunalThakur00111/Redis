@@ -86,6 +86,8 @@ int main() {
         check(first_reply == "+OK\r\n", "first SET failed");
         check(aof.append_after_command(first, first_reply, database, error),
               "failed to append first record");
+        // Appends only buffer the record now; the event loop flushes once per round.
+        check(aof.flush_pending(error), "failed to flush first record");
         check(main_syncs.load() == 0, "first sync ran on main thread");
         check(wait_until([]{ return first_sync_entered.load(); }),
               "background worker did not begin syncing");
@@ -95,6 +97,7 @@ int main() {
         check(second_reply == "+OK\r\n", "second SET failed");
         check(aof.append_after_command(second, second_reply, database, error),
               "failed to append while sync was in progress");
+        check(aof.flush_pending(error), "failed to flush while sync was in progress");
         check(background_syncs.load() == 1, "second sync started too early");
         release_first_sync = true;
         check(wait_until([]{ return background_syncs.load() >= 2; }),
@@ -106,6 +109,7 @@ int main() {
         check(third_reply == "+OK\r\n", "third SET failed");
         check(aof.append_after_command(third, third_reply, database, error),
               "failed to append third record");
+        check(aof.flush_pending(error), "failed to flush third record");
         check(wait_until([&aof]{
             std::string sync_error;
             return !aof.check_sync_error(sync_error) &&

@@ -41,6 +41,7 @@ void append_string(std::string& output, const std::string& value){
 
 void append_expiry(std::string& output, const storage::Entry& entry) {
     append_unsigned(output, entry.expires_at_ms.has_value() ? 1 : 0, 1);
+    
     if(entry.expires_at_ms){
         const std::int64_t deadline = *entry.expires_at_ms;
         const auto bits = std::bit_cast<std::uint64_t>(deadline);
