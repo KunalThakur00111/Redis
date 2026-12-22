@@ -104,23 +104,47 @@ struct Database {
         return found;
     }
 
-    void expire_some(std::size_t max_checks) {
-        std::size_t checked = 0;
-        const std::size_t check_this_turn = max_checks < expiring_keys.size() ? max_checks : expiring_keys.size();
-        while (checked < check_this_turn && !expiring_keys.empty()) {
-            if (expiry_cursor >= expiring_keys.size()) {
-                expiry_cursor = 0;
+    /*
+    The background sweep, like Redis's activeExpireCycle(): check keys_per_batch keys
+    with an expiry; if more than 10% of them had expired, there are probably many more,
+    so check the next batch straight away. Stop when a batch finds 10% or fewer, after
+    one full pass over expiring_keys, or after max_expire_time, because the caller holds
+    the database lock and every client waits meanwhile. (Deleting a key costs about
+    0.5 us, so 2 ms is about 3,900 deletions.)
+    */
+    static constexpr auto max_expire_time = std::chrono::milliseconds(2);
+
+    void expire_some(std::size_t keys_per_batch) {
+        const auto started = std::chrono::steady_clock::now();
+        const std::size_t one_pass = expiring_keys.size();
+        std::size_t checked_in_total = 0;
+
+        while (true) {
+            std::size_t checked = 0;
+            std::size_t expired = 0;
+            const std::size_t check_this_turn = keys_per_batch < expiring_keys.size() ? keys_per_batch : expiring_keys.size();
+            while (checked < check_this_turn && !expiring_keys.empty()) {
+                if (expiry_cursor >= expiring_keys.size()) {
+                    expiry_cursor = 0;
+                }
+
+                const std::string key = expiring_keys[expiry_cursor];
+                const std::size_t size_before = expiring_keys.size();
+
+                find_live(key);
+
+                if (expiring_keys.size() == size_before) {
+                    expiry_cursor++;
+                } else {
+                    expired++;
+                }
+                checked++;
             }
 
-            const std::string key = expiring_keys[expiry_cursor];
-            const std::size_t size_before = expiring_keys.size();
-
-            find_live(key);
-
-            if (expiring_keys.size() == size_before) {
-                expiry_cursor++;
-            }
-            checked++;
+            checked_in_total += checked;
+            if (checked == 0 || expired * 10 <= checked) return;// 10% or fewer expired
+            if (checked_in_total >= one_pass) return;
+            if (std::chrono::steady_clock::now() - started >= max_expire_time) return;
         }
     }
 

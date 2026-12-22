@@ -44,8 +44,11 @@ queued output reaches this size, the server pauses that client (Client::input_pa
 it runs none of its further requests and stops reading its socket until the output
 drains below this size again. So a client that reads slowly or never holds at most
 about this much plus one reply, and TCP itself makes it slow down its sending.
+It is 64 MiB, not smaller, because a client that sends a whole pipeline before reading
+any reply must not get stuck: while its replies are paused it cannot finish sending.
+Up to 64 MiB of replies are buffered for it, as real Redis would (which has no limit).
 */
-constexpr std::size_t max_pending_output = 128 * 1024;
+constexpr std::size_t max_pending_output = 64 * 1024 * 1024;
 
 static_assert(std::atomic<bool>::is_always_lock_free,
               "SIGINT shutdown needs a lock-free atomic flag");
@@ -212,6 +215,8 @@ void close_clients(const std::unordered_map<int, Client>& clients) {
 }
 
 constexpr std::size_t max_pending_connections = 256;// at most 256 newly assigned sockets waiting in one worker's connection inbox
+constexpr std::size_t max_batch_reply = 64 * 1024;// a batch's replies move to client.output once this big,
+//                                                  so up to 64 MiB of replies are never held twice in memory
 constexpr std::size_t max_commands_per_batch = 64;// process up to 64 commands before removing consumed input.
 
 bool notify_eventfd(int fd) {// to wake eventfd
@@ -333,12 +338,16 @@ public:
 
         const auto now = std::chrono::steady_clock::now();
         if(now < retry_after_) return true;
+
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
             now - last_snapshot_).count();
+
         bool time_ready = false;
+
         for(const SnapshotRule& rule : rules_){
             if(elapsed >= static_cast<std::int64_t>(rule.seconds)) time_ready = true;
         }
+        
         if(!time_ready) return true;
 
         std::unique_lock<std::mutex> lock;
@@ -429,7 +438,7 @@ class IoWorker {
             std::string reply;
 
             // stop at max_pending_output: the client is then paused (see input_paused below)
-            while(commands_this_batch < max_commands_per_batch &&
+            while(commands_this_batch < max_commands_per_batch && reply.size() < max_batch_reply &&
                   client.output.size() + reply.size() < max_pending_output){
                 auto parsed = protocol::parse_request(client.input, consumed);
                 if(parsed.status == protocol::ParseStatus::incomplete) break;
@@ -806,7 +815,7 @@ int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
         }
 
         std::lock_guard<std::mutex> lock(direct_execution.mutex);
-        database.expire_some(16);
+        database.expire_some(20);
         std::string expire_error;
         if(!direct_execution.aof.append_expired(database, expire_error)){// "DEL key" for each expired key
             std::cerr << expire_error << '\n';
@@ -1158,7 +1167,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
             exit_status = 1;
             break;
         }
-        database.expire_some(16);
+        database.expire_some(20);
         if(!aof.append_expired(database, aof_error)){// "DEL key" for each expired key
             std::cerr << aof_error << '\n';
             exit_status = 1;

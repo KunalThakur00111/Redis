@@ -1,5 +1,6 @@
-// Checks that a reply bigger than the 128 KiB output threshold arrives complete (alone,
-// pipelined, and after the client half-closes), and that a client which stops reading is
+// Checks that big replies arrive complete (alone, pipelined, and after the client
+// half-closes, also beyond the 64 MiB output threshold), that a client which sends a
+// whole pipeline before reading is not stuck, and that a client which stops reading is
 // paused instead of making the server buffer every reply it asked for.
 #include "test_support.h"
 
@@ -52,7 +53,7 @@ int main(int argc, char* argv[]) {
         }
         std::string expected = "*" + std::to_string(items) + "\r\n";
         for(int i = 0; i < items; i++) expected += "$10\r\n" + item(i) + "\r\n";
-        TEST_CHECK(expected.size() > 128 * 1024);// about 340 KB
+        TEST_CHECK(expected.size() > 128 * 1024);// about 340 KB, bigger than the old limit
         const std::string lrange = test::request({"LRANGE", "big", "0", "-1"});
 
         // 1. One big reply. (exchange() half-closes, so the server has read EOF already.)
@@ -72,21 +73,36 @@ int main(int argc, char* argv[]) {
             TEST_CHECK(test::read_exact(connection.get(), 7) == "+PONG\r\n");
         }
 
-        // 3. The same, but the client half-closes first: every reply must still come.
-        TEST_CHECK(test::exchange(server.port(), requests).size() == pipelined * expected.size());
+        // 3. The client half-closes first, and asks for about 85 MB: more than the 64 MiB
+        // threshold, so the server pauses and resumes it. Every reply must still come.
+        constexpr int beyond_threshold = 250;
+        std::string more;
+        for(int i = 0; i < beyond_threshold; i++) more += lrange;
+        TEST_CHECK(test::exchange(server.port(), more).size() == beyond_threshold * expected.size());
 
-        // 4. A client asks for 300 big replies (about 100 MB) and reads nothing.
-        constexpr int unread = 300;
+        // 4. A client sends 1,000,000 PINGs before reading any reply (test::exchange() does
+        // that). Its 7 MB of replies, more than the kernel's socket buffers hold, are
+        // buffered by the server, so it is not stuck.
+        constexpr int pings = 1000000;
+        std::string ping_requests;
+        for(int i = 0; i < pings; i++) ping_requests += test::request({"PING"});
+        TEST_CHECK(test::exchange(server.port(), ping_requests).size() == pings * 7);
+
+        // 5. A client asks for 1,000 big replies (about 340 MB) and reads nothing.
+        constexpr int unread = 1000;
         const long memory_before = resident_kib(server.pid());
         test::Fd slow = test::connect_to(server.port(), 5);
         std::string many;
         for(int i = 0; i < unread; i++) many += lrange;
         test::send_all(slow.get(), many);
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));// time to build them all
 
-        // Paused, not buffering 100 MB; other clients are served meanwhile.
+        // Paused at 64 MiB (plus one reply), not buffering 340 MB; other clients are
+        // served meanwhile. The bound allows for memory the allocator keeps after the
+        // earlier steps (a worker thread has its own malloc arena).
         const long growth_kib = resident_kib(server.pid()) - memory_before;
-        TEST_CHECK(growth_kib < 32 * 1024);
+        if(growth_kib >= 160 * 1024) std::cerr << "memory growth while paused: " << growth_kib << " KiB\n";
+        TEST_CHECK(growth_kib < 160 * 1024);
         TEST_CHECK(test::exchange_request(server.port(), {"PING"}) == "+PONG\r\n");
 
         // When it finally reads, it gets every reply, complete and in order.
