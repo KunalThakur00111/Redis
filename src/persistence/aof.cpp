@@ -17,6 +17,7 @@
 #include <limits>
 #include <string>
 #include <system_error>
+#include <sys/stat.h>// fstat(), the file size when replaying
 #include <sys/types.h>
 #include <unistd.h>
 #include <vector>
@@ -25,7 +26,8 @@
 namespace persistence {
 namespace {
 
-constexpr std::uint64_t max_record_size = 64 * 1024 * 1024;
+// Must hold a command with a 512 MiB value (the parser's max_bulk_length) and more.
+constexpr std::uint64_t max_record_size = 1024 * 1024 * 1024;
 
 std::string uppercase_ascii(std::string text) {
     for(char& ch : text){
@@ -238,11 +240,11 @@ std::string take_expired_deletions(storage::Database& database) {
     return output;
 }
 
-// The parser accepts at most 1024 arguments per command, so a big list, hash or set
-// is rewritten as several commands of at most this many arguments each.
+// A big list, hash or set is rewritten as several commands of at most this many
+// arguments each, so no single command (or replay step) gets huge.
 constexpr std::size_t max_rewrite_arguments = 1000;
 
-// A record is replayed as one unit, and must stay under max_record_size (64 MiB). We
+// A record is replayed as one unit, and must stay under max_record_size (1 GiB). We
 // close the current record once it passes 1 MiB, so even a huge key becomes many
 // moderate records instead of one giant one.
 constexpr std::size_t rewrite_record_target = 1024 * 1024;
@@ -448,6 +450,15 @@ bool Aof::open_and_replay(const std::string& path, storage::Database& database,
     } loading_guard{database};
     database.loading = true;
 
+    // Records can be up to 1 GiB, so a length is checked against what the file really
+    // holds before that much memory is allocated for it (a torn or damaged tail).
+    struct stat file_info{};
+    if(fstat(fd_, &file_info) < 0){
+        error = "AOF stat failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    const std::uint64_t file_size = static_cast<std::uint64_t>(file_info.st_size);
+
     while(true){
         char header[8];
         const ssize_t header_size = read_up_to(fd_, header, sizeof(header));
@@ -468,6 +479,15 @@ bool Aof::open_and_replay(const std::string& path, storage::Database& database,
         if(length == 0 || length > max_record_size){
             error = "AOF record length is invalid";
             return false;
+        }
+
+        if(length > file_size - static_cast<std::uint64_t>(complete_end) - sizeof(header)){
+            // the record is cut off: drop it, like a short read below
+            if(ftruncate(fd_, complete_end) < 0){
+                error = "AOF truncation failed: " + std::string(std::strerror(errno));
+                return false;
+            }
+            break;
         }
 
         std::string record(static_cast<std::size_t>(length), '\0');
@@ -547,7 +567,7 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
     }
     if(record.empty()) return true;
     if(record.size() > max_record_size){
-        error = "AOF record exceeds the 64 MiB limit";
+        error = "AOF record exceeds the 1 GiB limit";
         return false;
     }
     char header[8];
@@ -572,7 +592,7 @@ bool Aof::append_expired(storage::Database& database, std::string& error) {
     if(!check_sync_error(error)) return false;
     if(fd_ < 0 || record.empty()) return true;
     if(record.size() > max_record_size){
-        error = "AOF record exceeds the 64 MiB limit";
+        error = "AOF record exceeds the 1 GiB limit";
         return false;
     }
     char header[8];

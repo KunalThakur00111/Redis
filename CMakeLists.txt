@@ -76,11 +76,12 @@ if(BUILD_TESTING)
     add_executable(aof-short-record-test tests/aof_short_record_test.cpp)# container writes logged as commands
     add_executable(big-reply-test tests/big_reply_test.cpp)# replies bigger than the output threshold
     add_executable(expiry-sweep-test tests/expiry_sweep_test.cpp)# many keys expiring at once
+    add_executable(big-values-test tests/big_values_test.cpp)# Redis-sized values and commands
     add_executable(differential-ping-test tests/differential_ping_test.cpp)
     add_executable(io-threads-bench benchmarks/io_threads.cpp)
     add_executable(command-latency-bench benchmarks/command_latency.cpp)
     foreach(target socket-commands-test aof-restart-test aof-sigint-test runtime-snapshot-test io-threads-test aof-rewrite-test
-                   aof-short-record-test big-reply-test expiry-sweep-test differential-ping-test io-threads-bench command-latency-bench)
+                   aof-short-record-test big-reply-test expiry-sweep-test big-values-test differential-ping-test io-threads-bench command-latency-bench)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
         target_link_libraries(${target} PRIVATE Threads::Threads)
     endforeach()
@@ -127,4 +128,8 @@ if(BUILD_TESTING)
         COMMAND expiry-sweep-test $<TARGET_FILE:redis-server>)
     add_test(NAME expiry-sweep-single-thread
         COMMAND expiry-sweep-test $<TARGET_FILE:redis-server> --io-threads 1)
+    add_test(NAME big-values
+        COMMAND big-values-test $<TARGET_FILE:redis-server>)
+    add_test(NAME big-values-single-thread
+        COMMAND big-values-test $<TARGET_FILE:redis-server> --io-threads 1)
 endif()

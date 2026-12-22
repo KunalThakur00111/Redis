@@ -37,7 +37,13 @@
 namespace net {
 namespace {
 
-constexpr std::size_t max_pending_input = 128 * 1024;
+// As in Redis (client-query-buffer-limit): enough for one command with a 512 MiB value.
+// Memory is used only as bytes arrive, so a client that just announces a big value
+// costs nothing.
+constexpr std::size_t max_pending_input = 1024 * 1024 * 1024;
+// Bytes per recv(). With at most four reads per event, a client gets 256 KiB per round,
+// so a big value arrives in few rounds while other clients still get their turn.
+constexpr std::size_t read_chunk_size = 64 * 1024;
 /*
 Not a hard limit: a reply of any size is always queued in full. Once a client's
 queued output reaches this size, the server pauses that client (Client::input_paused):
@@ -70,6 +76,7 @@ struct Client {
     //                             AOF records of this round are flushed (see send_after_flush())
     bool input_paused = false;// output reached max_pending_output: run no more requests and read
     //                           nothing until it drains below that (the event handler resumes it)
+    protocol::ParseProgress parse_progress{};// how far the incomplete request in `input` is parsed
 };
 
 // Put a socket in nonblocking mode so accept/recv/send never wait for data.
@@ -98,13 +105,18 @@ bool would_block() {// means nothing more right now.
 // Parse every complete request currently buffered and queue its reply.
 bool process_input(Client& client, storage::Database& database,
                    persistence::Aof& aof, bool& aof_failed) {
+    // Bytes of finished requests; erased once at the end, not after every request, since
+    // with 64 KiB reads the buffer can hold thousands of small pipelined requests.
+    std::size_t consumed = 0;
     while (true) {
         if (client.output.size() >= max_pending_output) {// see max_pending_output
             client.input_paused = true;
+            client.input.erase(0, consumed);
             return true;
         }
-        auto request = protocol::parse_request(client.input);
+        auto request = protocol::parse_request(client.input, consumed, client.parse_progress);
         if (request.status == protocol::ParseStatus::incomplete) {
+            client.input.erase(0, consumed);
             return true;
         }
 
@@ -125,7 +137,7 @@ bool process_input(Client& client, storage::Database& database,
         }
 
         client.output += reply;
-        client.input.erase(0, request.consumed);
+        consumed += request.consumed;
     }
 }
 
@@ -440,7 +452,7 @@ class IoWorker {
             // stop at max_pending_output: the client is then paused (see input_paused below)
             while(commands_this_batch < max_commands_per_batch && reply.size() < max_batch_reply &&
                   client.output.size() + reply.size() < max_pending_output){
-                auto parsed = protocol::parse_request(client.input, consumed);
+                auto parsed = protocol::parse_request(client.input, consumed, client.parse_progress);
                 if(parsed.status == protocol::ParseStatus::incomplete) break;
 
                 if(parsed.status == protocol::ParseStatus::invalid){
@@ -505,7 +517,7 @@ class IoWorker {
             int reads_this_turn = 0;
             while(reads_this_turn < 4){
 
-                char buffer[4096];
+                char buffer[read_chunk_size];
                 ssize_t received = recv(socket, buffer, sizeof(buffer), 0);
 
                 if(received > 0){
@@ -1085,7 +1097,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
                 // At most four successful reads per event so other clients get time.
                 int reads_this_turn = 0;
                 while (reads_this_turn < 4) {
-                    char buffer[4096];
+                    char buffer[read_chunk_size];
                     ssize_t received = recv(client.socket, buffer, sizeof(buffer), 0);
                     if (received > 0) {
                         auto count = static_cast<std::size_t>(received);

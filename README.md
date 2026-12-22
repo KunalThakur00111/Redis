@@ -192,9 +192,11 @@ fresh clone does not contain the reference Redis binary.
    encoded bulk strings and null bulk strings.
 6. Run `ctest`, then try the `redis-cli` commands above.
 
-The parser allows up to 1024 arguments and a 64 KiB bulk string. Each client
-has a 128 KiB pending-input limit, enough for one maximum bulk string plus
-RESP framing. Replies of any size are queued in full; once a client's queued
+The parser allows up to 1,048,576 arguments and a 512 MiB bulk string, as Redis
+does. Each client has a 1 GiB pending-input limit, enough for one maximum bulk
+string plus RESP framing; memory is used only as bytes arrive. An incomplete
+request is not re-parsed when more bytes come: the parser continues where it
+stopped (`ParseProgress`), so a huge command is parsed in linear time. Replies of any size are queued in full; once a client's queued
 output reaches 64 MiB, the server pauses that client (runs none of its further
 requests and stops reading it) until the output drains. The server closes a
 client that exceeds the input limit or sends invalid RESP. The loop accepts at most 16 connections
