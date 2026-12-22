@@ -11,6 +11,8 @@
 #include <variant>
 #include <unordered_set>
 
+#include "sorted_set.h"
+
 namespace storage {
 
 // A Redis hash maps field names to string values.
@@ -34,12 +36,63 @@ struct ListPopResult{
 };
 
 struct Entry{
-    std::variant<std::deque<std::string>, std::string, Hash, Set> value;
+    std::variant<std::deque<std::string>, std::string, Hash, Set, SortedSet> value;
     std::optional<std::int64_t> expires_at_ms;// store expiry in absolute unix millisecond
+    std::size_t key_slot = 0;// this key's position in Database::key_slots (set by insert_entry())
 };
 
 struct Database {
-    std::unordered_map<std::string, Entry> values;
+    using Values = std::unordered_map<std::string, Entry>;
+    Values values;
+
+    /*
+    Every key once, in no particular order, so SCAN can walk the keys with a plain
+    number as its cursor and RANDOMKEY can pick one in O(1). (std::unordered_map
+    reorders everything when it grows, so its own order cannot be resumed later.)
+    Each slot points at the key's node in `values`; nodes never move, even when the
+    map grows. A removed key's slot is filled with the LAST slot's key (like
+    expiring_keys), and SCAN walks from the last slot down to slot 0, so the moved key
+    was either visited already or is still ahead: none is skipped (see scan_command()).
+    Only insert_entry(), erase_entry(), clear_all() and rename() change it, so keys
+    must be added and removed only through them.
+    */
+    std::vector<Values::value_type*> key_slots;
+
+    Database() = default;
+    // key_slots points into `values`: a copy would point into the original. Moving is
+    // fine, because the nodes move along with the map.
+    Database(const Database&) = delete;
+    Database& operator=(const Database&) = delete;
+    Database(Database&&) = default;
+    Database& operator=(Database&&) = default;
+
+    // Add a key (if it is not there yet) and give it a slot. Like values.emplace().
+    std::pair<Values::iterator, bool> insert_entry(const std::string& key, Entry entry) {
+        auto inserted = values.emplace(key, std::move(entry));
+        if (inserted.second) {
+            inserted.first->second.key_slot = key_slots.size();
+            key_slots.push_back(&*inserted.first);
+        }
+        return inserted;
+    }
+
+    // FLUSHALL / FLUSHDB: remove every key, with its expiry and slot.
+    void clear_all() {
+        values.clear();
+        key_slots.clear();
+        expiring_keys.clear();
+        expiry_positions.clear();
+        expiry_cursor = 0;
+    }
+
+    // True if the deadline has passed (never while loading). Unlike find_live(), it
+    // deletes nothing, so it is safe while walking over all keys (KEYS, SCAN).
+    bool is_expired(const Entry& entry) const {
+        if (!entry.expires_at_ms || loading) return false;
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        return *entry.expires_at_ms <= now_ms;
+    }
 
     std::vector<std::string> expiring_keys;// only keeping keys that have an expiry 
     std::unordered_map<std::string, std::size_t> expiry_positions;// there positions, expiring_keys[expiry_positions[key]] == key
@@ -57,6 +110,10 @@ struct Database {
     */
     bool loading = false;
     std::vector<std::string> expired_keys;
+    // A command whose effect cannot be replayed by running it again (SPOP picks random
+    // members) puts here the commands that do replay it ("SREM key m1 m2"); the AOF logs
+    // those instead of the command, then clears this.
+    std::vector<std::vector<std::string>> log_instead;
 
     // Add a key to the expiry index once.
     void track_expiry(const std::string& key) {
@@ -83,6 +140,11 @@ struct Database {
     // Remove the map entry and its expiry-index entry together.
     void erase_entry(std::unordered_map<std::string, Entry>::iterator found) {
         untrack_expiry(found->first);
+        // its slot gets the last slot's key (see key_slots)
+        const std::size_t slot = found->second.key_slot;
+        key_slots[slot] = key_slots.back();
+        key_slots[slot]->second.key_slot = slot;
+        key_slots.pop_back();
         values.erase(found);
     }
     
@@ -168,13 +230,19 @@ struct Database {
 
     void set(const std::string& key, const std::string& value, const std::optional<std::int64_t>& deadline_ms = std::nullopt){
         untrack_expiry(key);
-        values[key] = Entry{value,deadline_ms};
+        auto found = values.find(key);
+        if(found == values.end()){
+            found = insert_entry(key, Entry{value, deadline_ms}).first;
+        } else {
+            found->second.value = value;// keeps its slot in key_slots
+            found->second.expires_at_ms = deadline_ms;
+        }
         if(deadline_ms){
             const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
 
             if (*deadline_ms <= now_ms && !loading) {// while loading, keep it (see loading above)
-                values.erase(key);
+                erase_entry(found);
             } else {
                 track_expiry(key);
             }
@@ -231,11 +299,46 @@ struct Database {
         return true;
     }
 
+    /*
+    RENAME: the value and its deadline move to `to`, replacing whatever `to` held.
+    The node itself is moved (extract + insert), so its slot in key_slots stays valid.
+    Returns false if `from` does not exist.
+    */
+    bool rename(const std::string& from, const std::string& to) {
+        auto source = find_live(from);
+        if (source == values.end()) return false;
+        if (from == to) return true;
+        auto target = find_live(to);
+        if (target != values.end()) erase_entry(target);
+        untrack_expiry(from);
+        auto node = values.extract(source);
+        node.key() = to;
+        auto moved = values.insert(std::move(node)).position;
+        if (moved->second.expires_at_ms) track_expiry(to);
+        return true;
+    }
+
+    // COPY: `to` gets a copy of `from`'s value and deadline. False (nothing copied) if
+    // `from` is missing, or `to` exists and replace is false.
+    bool copy(const std::string& from, const std::string& to, bool replace) {
+        auto source = find_live(from);
+        if (source == values.end()) return false;
+        auto target = find_live(to);
+        if (target != values.end()) {
+            if (!replace) return false;
+            erase_entry(target);// other keys' iterators stay valid, `source` included
+        }
+        Entry copied{source->second.value, source->second.expires_at_ms};
+        insert_entry(to, std::move(copied));
+        if (source->second.expires_at_ms) track_expiry(to);
+        return true;
+    }
+
     std::optional<std::size_t> lpush(const std::string& key, const std::string& element){
         auto found = find_live(key);
 
         if(found == values.end()){
-            values.emplace(key, Entry{std::deque<std::string>{element},std::nullopt});
+            insert_entry(key, Entry{std::deque<std::string>{element},std::nullopt});
             return 1;
         }
 
@@ -274,7 +377,7 @@ struct Database {
         auto found = find_live(key);
 
         if(found == values.end()){
-            values.emplace(key, Entry{std::deque<std::string>{element}, std::nullopt});
+            insert_entry(key, Entry{std::deque<std::string>{element}, std::nullopt});
             return 1;
         }
 
@@ -336,7 +439,7 @@ struct Database {
 
         // Create a hash if the key does not exist.
         if(found == values.end()){
-            found = values.emplace(key, Entry{Hash{}, std::nullopt}).first;
+            found = insert_entry(key, Entry{Hash{}, std::nullopt}).first;
         }
 
         auto* hash = std::get_if<Hash>(&found->second.value);
@@ -390,7 +493,7 @@ struct Database {
 
         if(found == values.end()){
             // The first member creates both the set and its Redis key.
-            values.emplace(key, Entry{Set{member}, std::nullopt});
+            insert_entry(key, Entry{Set{member}, std::nullopt});
             return true;
         }
 

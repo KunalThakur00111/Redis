@@ -17,7 +17,8 @@ struct Example {
     std::vector<std::vector<std::string>> setup;// run before the command
     std::vector<std::string> command;// the write command itself
     std::vector<std::string> check;// run after the restart
-    std::string expected;// its reply; "positive" means a positive integer
+    std::string expected;// its reply; "positive" means a positive integer, "same" means the
+    //                      same reply as just before the crash (for random commands: SPOP)
 };
 
 std::string send(std::uint16_t port, const std::vector<std::string>& arguments) {
@@ -48,8 +49,10 @@ int main(int argc, char* argv[]) {
             TEST_CHECK(command.arity != 0 && command.handler != nullptr);
             TEST_CHECK(commands::find_command(name) == &command);
             if(command.first_key > 0) TEST_CHECK(command.key_step > 0);
-            if(command.flags & commands::write) TEST_CHECK(command.first_key > 0);
+            // a write command has keys, or is logged as it is (all_keys, e.g. FLUSHALL)
+            if(command.flags & commands::write) TEST_CHECK(command.first_key > 0 || (command.flags & commands::all_keys));
             if(command.flags & commands::short_aof) TEST_CHECK(command.flags & commands::write);
+            if(command.flags & commands::all_keys) TEST_CHECK((command.flags & commands::write) && command.first_key == 0);
         }
         TEST_CHECK(commands::find_command("NOSUCHCOMMAND") == nullptr);
 
@@ -90,6 +93,101 @@ int main(int argc, char* argv[]) {
                       {"SISMEMBER", "k:sadd", "a"}, ":1\r\n"}},
             {"SREM", {{{"SADD", "k:srem", "a", "b"}}, {"SREM", "k:srem", "a"},
                       {"SCARD", "k:srem"}, ":1\r\n"}},
+            {"UNLINK", {{{"SET", "k:unlink", "v"}}, {"UNLINK", "k:unlink"}, {"EXISTS", "k:unlink"}, ":0\r\n"}},
+            {"RENAME", {{{"SET", "k:rename", "v"}, {"PEXPIREAT", "k:rename", "4102444800000"}},
+                        {"RENAME", "k:rename", "k:renamed"}, {"PEXPIRETIME", "k:renamed"}, ":4102444800000\r\n"}},
+            {"RENAMENX", {{{"SET", "k:renamenx", "v"}}, {"RENAMENX", "k:renamenx", "k:renamednx"},
+                          {"GET", "k:renamednx"}, "$1\r\nv\r\n"}},
+            {"COPY", {{{"RPUSH", "k:copy", "a", "b"}}, {"COPY", "k:copy", "k:copied"},
+                      {"LRANGE", "k:copied", "0", "-1"}, "*2\r\n$1\r\na\r\n$1\r\nb\r\n"}},
+            // strings
+            {"APPEND", {{{"SET", "k:append", "a"}}, {"APPEND", "k:append", "b"}, {"GET", "k:append"}, "$2\r\nab\r\n"}},
+            {"SETRANGE", {{{"SET", "k:setrange", "hello"}}, {"SETRANGE", "k:setrange", "1", "EY"},
+                          {"GET", "k:setrange"}, "$5\r\nhEYlo\r\n"}},
+            {"GETSET", {{{"SET", "k:getset", "old"}}, {"GETSET", "k:getset", "v"}, {"GET", "k:getset"}, "$1\r\nv\r\n"}},
+            {"GETEX", {{{"SET", "k:getex", "v"}}, {"GETEX", "k:getex", "EXAT", "4102444800"},
+                       {"EXPIRETIME", "k:getex"}, ":4102444800\r\n"}},
+            {"SETNX", {{}, {"SETNX", "k:setnx", "v"}, {"GET", "k:setnx"}, "$1\r\nv\r\n"}},
+            {"SETEX", {{}, {"SETEX", "k:setex", "1000", "v"}, {"TTL", "k:setex"}, "positive"}},
+            {"PSETEX", {{}, {"PSETEX", "k:psetex", "1000000", "v"}, {"PTTL", "k:psetex"}, "positive"}},
+            {"MSETNX", {{}, {"MSETNX", "k:msetnx1", "a", "k:msetnx2", "b"}, {"MGET", "k:msetnx1", "k:msetnx2"},
+                        "*2\r\n$1\r\na\r\n$1\r\nb\r\n"}},
+            {"INCRBYFLOAT", {{{"SET", "k:incrbyfloat", "1.5"}}, {"INCRBYFLOAT", "k:incrbyfloat", "0.25"},
+                             {"GET", "k:incrbyfloat"}, "$4\r\n1.75\r\n"}},
+            // lists
+            {"LPUSHX", {{{"RPUSH", "k:lpushx", "x"}}, {"LPUSHX", "k:lpushx", "a"}, {"LRANGE", "k:lpushx", "0", "-1"},
+                        "*2\r\n$1\r\na\r\n$1\r\nx\r\n"}},
+            {"RPUSHX", {{{"RPUSH", "k:rpushx", "x"}}, {"RPUSHX", "k:rpushx", "a"}, {"LRANGE", "k:rpushx", "0", "-1"},
+                        "*2\r\n$1\r\nx\r\n$1\r\na\r\n"}},
+            {"LSET", {{{"RPUSH", "k:lset", "a", "b"}}, {"LSET", "k:lset", "-1", "z"}, {"LRANGE", "k:lset", "0", "-1"},
+                      "*2\r\n$1\r\na\r\n$1\r\nz\r\n"}},
+            {"LTRIM", {{{"RPUSH", "k:ltrim", "a", "b", "c"}}, {"LTRIM", "k:ltrim", "1", "1"},
+                       {"LRANGE", "k:ltrim", "0", "-1"}, "*1\r\n$1\r\nb\r\n"}},
+            {"LREM", {{{"RPUSH", "k:lrem", "a", "b", "a"}}, {"LREM", "k:lrem", "0", "a"},
+                      {"LRANGE", "k:lrem", "0", "-1"}, "*1\r\n$1\r\nb\r\n"}},
+            {"LINSERT", {{{"RPUSH", "k:linsert", "a", "c"}}, {"LINSERT", "k:linsert", "AFTER", "a", "b"},
+                         {"LRANGE", "k:linsert", "0", "-1"}, "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"}},
+            {"LMOVE", {{{"RPUSH", "k:lmove", "a", "b"}}, {"LMOVE", "k:lmove", "k:lmoved", "LEFT", "RIGHT"},
+                       {"LRANGE", "k:lmoved", "0", "-1"}, "*1\r\n$1\r\na\r\n"}},
+            {"RPOPLPUSH", {{{"RPUSH", "k:rpoplpush", "a", "b"}}, {"RPOPLPUSH", "k:rpoplpush", "k:rpoplpush"},
+                           {"LRANGE", "k:rpoplpush", "0", "-1"}, "*2\r\n$1\r\nb\r\n$1\r\na\r\n"}},
+            {"LMPOP", {{{"RPUSH", "k:lmpop", "a", "b", "c"}}, {"LMPOP", "2", "k:lmpop-none", "k:lmpop", "RIGHT", "COUNT", "2"},
+                       {"LRANGE", "k:lmpop", "0", "-1"}, "*1\r\n$1\r\na\r\n"}},
+            // hashes
+            {"HSETNX", {{}, {"HSETNX", "k:hsetnx", "f", "v"}, {"HGET", "k:hsetnx", "f"}, "$1\r\nv\r\n"}},
+            {"HMSET", {{}, {"HMSET", "k:hmset", "f", "v", "g", "w"}, {"HLEN", "k:hmset"}, ":2\r\n"}},
+            {"HINCRBY", {{{"HSET", "k:hincrby", "n", "5"}}, {"HINCRBY", "k:hincrby", "n", "-7"},
+                         {"HGET", "k:hincrby", "n"}, "$2\r\n-2\r\n"}},
+            {"HINCRBYFLOAT", {{{"HSET", "k:hincrbyfloat", "n", "1"}}, {"HINCRBYFLOAT", "k:hincrbyfloat", "n", "0.5"},
+                              {"HGET", "k:hincrbyfloat", "n"}, "$3\r\n1.5\r\n"}},
+            {"HGETDEL", {{{"HSET", "k:hgetdel", "f", "v", "g", "w"}}, {"HGETDEL", "k:hgetdel", "FIELDS", "1", "f"},
+                         {"HLEN", "k:hgetdel"}, ":1\r\n"}},
+            // sets
+            {"SMOVE", {{{"SADD", "k:smove", "a", "b"}}, {"SMOVE", "k:smove", "k:smoved", "a"},
+                       {"SMEMBERS", "k:smoved"}, "*1\r\n$1\r\na\r\n"}},
+            {"SPOP", {{{"SADD", "k:spop", "a", "b", "c", "d", "e"}}, {"SPOP", "k:spop", "2"},
+                      {"SMISMEMBER", "k:spop", "a", "b", "c", "d", "e"}, "same"}},// which 3 are left, in a fixed order
+            {"SINTERSTORE", {{{"SADD", "k:si1", "a", "b"}, {"SADD", "k:si2", "b", "c"}},
+                             {"SINTERSTORE", "k:sinter", "k:si1", "k:si2"}, {"SMEMBERS", "k:sinter"}, "*1\r\n$1\r\nb\r\n"}},
+            {"SUNIONSTORE", {{{"SADD", "k:su1", "a"}, {"SADD", "k:su2", "a"}},
+                             {"SUNIONSTORE", "k:sunion", "k:su1", "k:su2"}, {"SMEMBERS", "k:sunion"}, "*1\r\n$1\r\na\r\n"}},
+            {"SDIFFSTORE", {{{"SADD", "k:sd1", "a", "b"}, {"SADD", "k:sd2", "b"}},
+                            {"SDIFFSTORE", "k:sdiff", "k:sd1", "k:sd2"}, {"SMEMBERS", "k:sdiff"}, "*1\r\n$1\r\na\r\n"}},
+            // sorted sets
+            {"ZADD", {{}, {"ZADD", "k:zadd", "1.5", "a", "-inf", "b"}, {"ZRANGE", "k:zadd", "0", "-1", "WITHSCORES"},
+                      "*4\r\n$1\r\nb\r\n$4\r\n-inf\r\n$1\r\na\r\n$3\r\n1.5\r\n"}},
+            {"ZINCRBY", {{{"ZADD", "k:zincrby", "1", "a"}}, {"ZINCRBY", "k:zincrby", "0.1", "a"},
+                         {"ZSCORE", "k:zincrby", "a"}, "$3\r\n1.1\r\n"}},
+            {"ZREM", {{{"ZADD", "k:zrem", "1", "a", "2", "b"}}, {"ZREM", "k:zrem", "a"}, {"ZCARD", "k:zrem"}, ":1\r\n"}},
+            {"ZRANGESTORE", {{{"ZADD", "k:zsrc", "1", "a", "2", "b", "3", "c"}}, {"ZRANGESTORE", "k:zdst", "k:zsrc", "(1", "+inf", "BYSCORE"},
+                             {"ZRANGE", "k:zdst", "0", "-1"}, "*2\r\n$1\r\nb\r\n$1\r\nc\r\n"}},
+            {"ZREMRANGEBYRANK", {{{"ZADD", "k:zrrr", "1", "a", "2", "b", "3", "c"}}, {"ZREMRANGEBYRANK", "k:zrrr", "0", "1"},
+                                 {"ZRANGE", "k:zrrr", "0", "-1"}, "*1\r\n$1\r\nc\r\n"}},
+            {"ZREMRANGEBYSCORE", {{{"ZADD", "k:zrrs", "1", "a", "2", "b", "3", "c"}}, {"ZREMRANGEBYSCORE", "k:zrrs", "(1", "2"},
+                                  {"ZRANGE", "k:zrrs", "0", "-1"}, "*2\r\n$1\r\na\r\n$1\r\nc\r\n"}},
+            {"ZREMRANGEBYLEX", {{{"ZADD", "k:zrrl", "0", "a", "0", "b", "0", "c"}}, {"ZREMRANGEBYLEX", "k:zrrl", "[b", "+"},
+                                {"ZRANGE", "k:zrrl", "0", "-1"}, "*1\r\n$1\r\na\r\n"}},
+            {"ZPOPMIN", {{{"ZADD", "k:zpopmin", "1", "a", "2", "b"}}, {"ZPOPMIN", "k:zpopmin"}, {"ZRANGE", "k:zpopmin", "0", "-1"},
+                         "*1\r\n$1\r\nb\r\n"}},
+            {"ZPOPMAX", {{{"ZADD", "k:zpopmax", "1", "a", "2", "b"}}, {"ZPOPMAX", "k:zpopmax", "2"}, {"EXISTS", "k:zpopmax"}, ":0\r\n"}},
+            {"ZMPOP", {{{"ZADD", "k:zmpop", "1", "a", "2", "b"}}, {"ZMPOP", "2", "k:zmpop-none", "k:zmpop", "MAX"},
+                       {"ZRANGE", "k:zmpop", "0", "-1"}, "*1\r\n$1\r\na\r\n"}},
+            {"ZUNIONSTORE", {{{"ZADD", "k:zu1", "1", "a"}, {"SADD", "k:zu2", "a", "b"}},
+                             {"ZUNIONSTORE", "k:zunion", "2", "k:zu1", "k:zu2", "WEIGHTS", "2", "3"},
+                             {"ZRANGE", "k:zunion", "0", "-1", "WITHSCORES"}, "*4\r\n$1\r\nb\r\n$1\r\n3\r\n$1\r\na\r\n$1\r\n5\r\n"}},
+            {"ZINTERSTORE", {{{"ZADD", "k:zi1", "1", "a", "2", "b"}, {"ZADD", "k:zi2", "5", "b"}},
+                             {"ZINTERSTORE", "k:zinter", "2", "k:zi1", "k:zi2", "AGGREGATE", "MAX"},
+                             {"ZRANGE", "k:zinter", "0", "-1", "WITHSCORES"}, "*2\r\n$1\r\nb\r\n$1\r\n5\r\n"}},
+            {"ZDIFFSTORE", {{{"ZADD", "k:zd1", "1", "a", "2", "b"}, {"ZADD", "k:zd2", "5", "b"}},
+                            {"ZDIFFSTORE", "k:zdiff", "2", "k:zd1", "k:zd2"}, {"ZRANGE", "k:zdiff", "0", "-1", "WITHSCORES"},
+                            "*2\r\n$1\r\na\r\n$1\r\n1\r\n"}},
+            // all_keys commands run on their own server below (they would wipe the others);
+            // "k:after" is written after them, so DBSIZE 1 means: flushed, and later writes kept
+            {"FLUSHALL", {{{"SET", "k:before", "v"}}, {"FLUSHALL"}, {"DBSIZE"}, ":1\r\n"}},
+            {"FLUSHDB", {{{"SET", "k:before", "v"}}, {"FLUSHDB", "SYNC"}, {"DBSIZE"}, ":1\r\n"}},
+        };
+        auto changes_all_keys = [](const std::string& name){
+            return (commands::find_command(name)->flags & commands::all_keys) != 0;
         };
         for(const commands::Command& command : commands::all_commands()){
             if(!(command.flags & commands::write)) continue;
@@ -103,23 +201,52 @@ int main(int argc, char* argv[]) {
         // 3. Run them all, crash, restart, check every change is still there.
         test::TemporaryDirectory directory;
         std::vector<std::string> options{"--aof", directory.path() + "/data.aof"};
+        std::map<std::string, std::string> before_crash;// check replies of the "same" examples
         options.insert(options.end(), argv + 2, argv + argc);
         {
             test::Server server(argv[1], options);
             for(const auto& [name, example] : examples){
+                if(changes_all_keys(name)) continue;
                 for(const auto& step : example.setup) TEST_CHECK(send(server.port(), step)[0] != '-');
                 TEST_CHECK(send(server.port(), example.command)[0] != '-');
+            }
+            for(const auto& [name, example] : examples){
+                if(example.expected == "same") before_crash[name] = send(server.port(), example.check);
             }
             server.stop();// SIGKILL: only the AOF can bring the changes back
         }
         {
             test::Server server(argv[1], options);
             for(const auto& [name, example] : examples){
+                if(changes_all_keys(name)) continue;
                 const std::string reply = send(server.port(), example.check);
-                if(!matches(reply, example.expected)){
+                const bool restored = example.expected == "same" ? reply == before_crash[name]
+                                                                 : matches(reply, example.expected);
+                if(!restored){
                     std::cerr << name << " was not restored: got " << reply << '\n';
                     return 1;
                 }
+            }
+        }
+        // 4. all_keys commands, each on a fresh server: setup, the command, one more write,
+        //    crash, restart.
+        for(const auto& [name, example] : examples){
+            if(!changes_all_keys(name)) continue;
+            test::TemporaryDirectory own_directory;
+            std::vector<std::string> own_options{"--aof", own_directory.path() + "/data.aof"};
+            own_options.insert(own_options.end(), argv + 2, argv + argc);
+            {
+                test::Server server(argv[1], own_options);
+                for(const auto& step : example.setup) TEST_CHECK(send(server.port(), step)[0] != '-');
+                TEST_CHECK(send(server.port(), example.command)[0] != '-');
+                TEST_CHECK(send(server.port(), {"SET", "k:after", "v"}) == "+OK\r\n");
+                server.stop();
+            }
+            test::Server server(argv[1], own_options);
+            const std::string reply = send(server.port(), example.check);
+            if(!matches(reply, example.expected) || send(server.port(), {"GET", "k:after"}) != "$1\r\nv\r\n"){
+                std::cerr << name << " was not restored: got " << reply << '\n';
+                return 1;
             }
         }
         std::cout << "Command table test passed (" << names.size() << " commands, "

@@ -19,6 +19,7 @@
 #include <utility>
 #include <variant>
 #include <bit>
+#include <cmath>
 #include <type_traits>
 
 namespace persistence {
@@ -34,6 +35,7 @@ template<> constexpr std::uint64_t snapshot_type_tag<std::string> = 1;
 template<> constexpr std::uint64_t snapshot_type_tag<std::deque<std::string>> = 2;
 template<> constexpr std::uint64_t snapshot_type_tag<storage::Hash> = 3;
 template<> constexpr std::uint64_t snapshot_type_tag<storage::Set> = 4;
+template<> constexpr std::uint64_t snapshot_type_tag<storage::SortedSet> = 5;
 
 void append_unsigned(std::string& output, std::uint64_t value, std::size_t bytes) {
     for(std::size_t i = 0; i < bytes; i++){
@@ -147,6 +149,25 @@ bool read_value(Reader& reader, storage::Hash& hash, std::string& error) {// typ
     return true;
 }
 
+bool read_value(Reader& reader, storage::SortedSet& zset, std::string& error) {// type 5 is sorted set
+    std::uint64_t count;
+    if(!reader.read_unsigned(count, 8) || count > reader.remaining() / 16){// a member length and a score
+        error = "Snapshot sorted set is invalid";
+        return false;
+    }
+    for(std::uint64_t i = 0; i < count; i++){
+        std::string member;
+        std::uint64_t bits;
+        if(!reader.read_string(member) || !reader.read_unsigned(bits, 8) ||
+           std::isnan(std::bit_cast<double>(bits)) || zset.find(member) != nullptr){
+            error = "Snapshot sorted set member is invalid";
+            return false;
+        }
+        zset.insert(std::move(member), std::bit_cast<double>(bits));
+    }
+    return true;
+}
+
 bool read_value(Reader& reader, storage::Set& set, std::string& error) {// type 4 is set
     std::uint64_t count;
     if(!reader.read_unsigned(count, 8) || count > reader.remaining() / 8){
@@ -256,6 +277,15 @@ std::string encode_snapshot(const storage::Database& database, std::uint64_t aof
                 append_unsigned(output, set.size(), 8);
                 for(const auto& member : set) append_string(output, member);
             },
+            [&](const storage::SortedSet& zset){
+                append_unsigned(output, snapshot_type_tag<storage::SortedSet>, 1);
+                append_expiry(output, entry);
+                append_unsigned(output, zset.size(), 8);
+                for(const auto* node = zset.first(); node; node = node->next()){// in order
+                    append_string(output, node->member);
+                    append_unsigned(output, std::bit_cast<std::uint64_t>(node->score), 8);// the exact bits
+                }
+            },
         }, entry.value);
     }
     append_unsigned(output, checksum(output), 4);
@@ -305,7 +335,7 @@ bool decode_snapshot(std::string_view data, storage::Database& database,
         }
         if(!read_entry(reader, entry, error)) return false;
 
-        auto inserted = restored.values.emplace(std::move(key), std::move(entry));
+        auto inserted = restored.insert_entry(key, std::move(entry));
         
         if(!inserted.second){
             error = "Snapshot contains a duplicate key";

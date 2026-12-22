@@ -17,6 +17,7 @@ add_executable(redis-server
     src/protocol/resp_parser.cpp
     src/protocol/resp_writer.cpp
     src/commands/command_handler.cpp
+    src/commands/glob_match.cpp
 )
 target_compile_options(redis-server PRIVATE -Wall -Wextra -Wpedantic)
 find_package(Threads REQUIRED)
@@ -30,6 +31,10 @@ if(BUILD_TESTING)
     )
     target_compile_options(resp-parser-test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME resp-parser COMMAND resp-parser-test)
+
+    add_executable(sorted-set-test tests/sorted_set_test.cpp)# the skiplist against a simple model
+    target_compile_options(sorted-set-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME sorted-set COMMAND sorted-set-test)
 
     add_executable(snapshot-test
         tests/snapshot_test.cpp
@@ -45,6 +50,7 @@ if(BUILD_TESTING)
         src/protocol/resp_parser.cpp
         src/protocol/resp_writer.cpp
         src/commands/command_handler.cpp
+        src/commands/glob_match.cpp
     )
     target_compile_options(aof-sync-test PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(aof-sync-test PRIVATE Threads::Threads)
@@ -54,6 +60,7 @@ if(BUILD_TESTING)
     add_executable(command-table-test# every write command must survive a restart
         tests/command_table_test.cpp
         src/commands/command_handler.cpp
+        src/commands/glob_match.cpp
         src/protocol/resp_writer.cpp
     )
     target_compile_options(command-table-test PRIVATE -Wall -Wextra -Wpedantic)
@@ -77,11 +84,12 @@ if(BUILD_TESTING)
     add_executable(big-reply-test tests/big_reply_test.cpp)# replies bigger than the output threshold
     add_executable(expiry-sweep-test tests/expiry_sweep_test.cpp)# many keys expiring at once
     add_executable(big-values-test tests/big_values_test.cpp)# Redis-sized values and commands
+    add_executable(generic-keys-test tests/generic_keys_test.cpp)# TYPE, KEYS, SCAN, RENAME, COPY, FLUSHALL...
     add_executable(differential-ping-test tests/differential_ping_test.cpp)
     add_executable(io-threads-bench benchmarks/io_threads.cpp)
     add_executable(command-latency-bench benchmarks/command_latency.cpp)
     foreach(target socket-commands-test aof-restart-test aof-sigint-test runtime-snapshot-test io-threads-test aof-rewrite-test
-                   aof-short-record-test big-reply-test expiry-sweep-test big-values-test differential-ping-test io-threads-bench command-latency-bench)
+                   aof-short-record-test big-reply-test expiry-sweep-test big-values-test generic-keys-test differential-ping-test io-threads-bench command-latency-bench)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
         target_link_libraries(${target} PRIVATE Threads::Threads)
     endforeach()
@@ -132,4 +140,16 @@ if(BUILD_TESTING)
         COMMAND big-values-test $<TARGET_FILE:redis-server>)
     add_test(NAME big-values-single-thread
         COMMAND big-values-test $<TARGET_FILE:redis-server> --io-threads 1)
+    add_test(NAME generic-keys
+        COMMAND generic-keys-test $<TARGET_FILE:redis-server>)
+    add_test(NAME generic-keys-single-thread
+        COMMAND generic-keys-test $<TARGET_FILE:redis-server> --io-threads 1)
+    # Random commands compared with a real Redis, then crash + restart checks. Only when
+    # configured with -DREDIS_REFERENCE=/path/to/real/redis-server.
+    if(REDIS_REFERENCE)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME differential-fuzz
+            COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/differential_fuzz.py
+                    $<TARGET_FILE:redis-server> ${REDIS_REFERENCE} --commands 20000 --restart-every 1000)
+    endif()
 endif()

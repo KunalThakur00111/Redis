@@ -90,6 +90,12 @@ std::string snapshot_keys(const std::vector<std::string>& keys, storage::Databas
             [&](const storage::Set& set){
                 for(const auto& member : set) append_command(output, {"SADD", key, member});
             },
+            [&](const storage::SortedSet& zset){
+                // format_score() prints exactly the same double back (see grisu.h)
+                for(const auto* node = zset.first(); node; node = node->next()){
+                    append_command(output, {"ZADD", key, storage::format_score(node->score), node->member});
+                }
+            },
         }, entry.value);
         if(entry.expires_at_ms){
             append_command(output, {"PEXPIREAT", key, std::to_string(*entry.expires_at_ms)});
@@ -337,6 +343,15 @@ bool rewrite_key(RewriteWriter& writer, const std::string& key, const storage::E
         [&](const storage::Set& set){
             return emit_batches("SADD", std::vector<std::string>(set.begin(), set.end()), 1);
         },
+        [&](const storage::SortedSet& zset){
+            std::vector<std::string> pairs;// score, member, score, member...
+            pairs.reserve(zset.size() * 2);
+            for(const auto* node = zset.first(); node; node = node->next()){
+                pairs.push_back(storage::format_score(node->score));
+                pairs.push_back(node->member);
+            }
+            return emit_batches("ZADD", pairs, 2);
+        },
     }, entry.value);
     if(!emitted) return false;
 
@@ -547,6 +562,9 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
 
     const bool log_as_command = log_as_command_;
     log_as_command_ = false;// it only applies to the command that note_before_command() saw
+    // Commands to log in place of this one (SPOP -> SREM, see Database::log_instead).
+    const auto log_instead = std::move(database.log_instead);
+    database.log_instead.clear();
 
     // Keys that expired during this command (even a GET) come first, in the same record:
     // in memory they were deleted before this command changed anything.
@@ -557,7 +575,21 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
     const bool changed = !reply.empty() && reply[0] != '-';
     const auto keys = changed ? affected_keys(arguments) : std::vector<std::string>{};
 
-    if(keys.empty()){
+    // FLUSHALL and FLUSHDB have no keys to snapshot: they are logged as they are. So are
+    // verbatim_aof commands (LSET, SINTERSTORE, ...): replaying them gives the same result.
+    bool logged_as_is = false;
+    if(changed && !log_instead.empty()){
+        for(const auto& instead : log_instead) append_command_vector(record, instead);
+        logged_as_is = true;
+    } else if(changed && !arguments.empty()){
+        const commands::Command* command = commands::find_command(uppercase_ascii(arguments[0]));
+        if(command != nullptr && (command->flags & (commands::all_keys | commands::verbatim_aof))){
+            append_command_vector(record, arguments);
+            logged_as_is = true;
+        }
+    }
+
+    if(keys.empty() || logged_as_is){
         // nothing more to log
     } else if(log_as_command){
         append_command_vector(record, arguments);// e.g. LPUSH k x: a few bytes, not the whole list

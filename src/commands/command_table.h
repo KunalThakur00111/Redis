@@ -16,6 +16,11 @@ enum Flags : unsigned {
     //                     MULTI queues it, replication sends it)
     short_aof = 1u << 1,// the AOF logs the command itself instead of the key's whole value
     //                     (see Aof::note_before_command())
+    all_keys  = 1u << 2,// changes the whole database and has no key arguments (FLUSHALL):
+    //                     the AOF logs the command itself
+    verbatim_aof = 1u << 3,// always logged as the command itself: replaying it gives exactly
+    //                        the same result (no clock, no randomness), and its keys may be
+    //                        big, so logging their whole values would be slow (LSET, SINTERSTORE)
 };
 
 // name is the upper-case command name, so one function can serve several commands
@@ -35,6 +40,9 @@ struct Command {
     int last_key;
     int key_step;
     Handler handler;
+    // For "numkeys key [key ...]" commands (LMPOP, SINTERCARD): the argument holding the
+    // number of keys, which follow it. 0 for all other commands.
+    int numkeys_index = 0;
 };
 
 // The command with this upper-case name, or nullptr. One hash lookup.

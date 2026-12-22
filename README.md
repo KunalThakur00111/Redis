@@ -6,9 +6,33 @@ strings over TCP and currently supports `PING`, `ECHO`, `SET`, `MSET`, `GET`, `D
 `TTL`, `PTTL`, `PERSIST`, `EXPIRETIME`, `PEXPIRETIME`, `GETDEL`, `INCR`, `DECR`,
 `INCRBY`, `DECRBY`, `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`,
 `LINDEX`, `HSET`, `HGET`, `HDEL`, `HLEN`, `SADD`, `SREM`, `SISMEMBER`,
-`SCARD`, and `SMEMBERS`.
-`SET` supports `NX`, `XX`, `EX`, `PX`, `EXAT`, and `PXAT`, including a condition
-with an expiry.
+`SCARD`, `SMEMBERS`, `TYPE`, `KEYS`, `SCAN` (`MATCH`, `COUNT`, `TYPE`),
+`RANDOMKEY`, `TOUCH`, `UNLINK`, `RENAME`, `RENAMENX`, `COPY`, `FLUSHALL`, and
+`FLUSHDB`. There is one database (number 0), so `COPY ... DB n` accepts only 0.
+`SET` supports `NX`, `XX`, `GET`, `KEEPTTL`, `EX`, `PX`, `EXAT`, and `PXAT`, in any
+order.
+Strings also have `APPEND`, `STRLEN`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `GETSET`,
+`GETEX`, `SETNX`, `SETEX`, `PSETEX`, `MSETNX`, `INCRBYFLOAT`, and `LCS`; lists
+`LPUSHX`, `RPUSHX`, `LSET`, `LTRIM`, `LREM`, `LINSERT`, `LMOVE`, `RPOPLPUSH`,
+`LMPOP`, and `LPOS`; hashes `HSETNX`, `HMSET`, `HMGET`, `HGETALL`, `HKEYS`, `HVALS`,
+`HEXISTS`, `HSTRLEN`, `HINCRBY`, `HINCRBYFLOAT`, `HGETDEL`, `HRANDFIELD`, and
+`HSCAN`; sets `SMISMEMBER`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SINTER`, `SUNION`,
+`SDIFF`, `SINTERSTORE`, `SUNIONSTORE`, `SDIFFSTORE`, `SINTERCARD`, and `SSCAN`.
+Sorted sets have `ZADD` (`NX`, `XX`, `GT`, `LT`, `CH`, `INCR`), `ZINCRBY`, `ZREM`,
+`ZCARD`, `ZSCORE`, `ZMSCORE`, `ZCOUNT`, `ZLEXCOUNT`, `ZRANK`, `ZREVRANK`, `ZRANGE`
+(`BYSCORE`, `BYLEX`, `REV`, `LIMIT`, `WITHSCORES`), `ZRANGESTORE`, `ZREVRANGE`,
+`ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`,
+`ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZPOPMIN`, `ZPOPMAX`,
+`ZMPOP`, `ZRANDMEMBER`, `ZSCAN`, `ZUNION`, `ZINTER`, `ZDIFF`, `ZINTERCARD`,
+`ZUNIONSTORE`, `ZINTERSTORE`, and `ZDIFFSTORE`. They are a skiplist plus a hash
+table, as in Redis (`src/storage/sorted_set.h`), and scores print exactly as Redis
+prints them (`src/storage/grisu.h`). A score of -0 is stored as 0, as Redis's
+compact encoding for small sorted sets does.
+`HSCAN`, `SSCAN` and `ZSCAN` return every match in one reply (cursor 0), which Redis
+also does for small hashes and sets. The blocking commands (`BLPOP`, `BZPOPMIN`...) and
+hash field expiry (`HEXPIRE`...) are not implemented yet.
+`tests/differential_fuzz.py` compares random commands with a real Redis; configure
+with `-DREDIS_REFERENCE=/path/to/redis-server` to run it as a ctest.
 Data is shared between clients. By default it disappears when the process exits;
 the optional append-only log described below restores it on restart.
 
