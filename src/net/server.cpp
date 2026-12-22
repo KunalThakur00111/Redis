@@ -38,6 +38,13 @@ namespace net {
 namespace {
 
 constexpr std::size_t max_pending_input = 128 * 1024;
+/*
+Not a hard limit: a reply of any size is always queued in full. Once a client's
+queued output reaches this size, the server pauses that client (Client::input_paused):
+it runs none of its further requests and stops reading its socket until the output
+drains below this size again. So a client that reads slowly or never holds at most
+about this much plus one reply, and TCP itself makes it slow down its sending.
+*/
 constexpr std::size_t max_pending_output = 128 * 1024;
 
 static_assert(std::atomic<bool>::is_always_lock_free,
@@ -58,6 +65,8 @@ struct Client {
     std::uint32_t watched_events = EPOLLIN;
     bool awaiting_flush = false;// got new replies this round; they may only be sent after the
     //                             AOF records of this round are flushed (see send_after_flush())
+    bool input_paused = false;// output reached max_pending_output: run no more requests and read
+    //                           nothing until it drains below that (the event handler resumes it)
 };
 
 // Put a socket in nonblocking mode so accept/recv/send never wait for data.
@@ -87,6 +96,10 @@ bool would_block() {// means nothing more right now.
 bool process_input(Client& client, storage::Database& database,
                    persistence::Aof& aof, bool& aof_failed) {
     while (true) {
+        if (client.output.size() >= max_pending_output) {// see max_pending_output
+            client.input_paused = true;
+            return true;
+        }
         auto request = protocol::parse_request(client.input);
         if (request.status == protocol::ParseStatus::incomplete) {
             return true;
@@ -94,10 +107,6 @@ bool process_input(Client& client, storage::Database& database,
 
         if (request.status == protocol::ParseStatus::invalid) {
             std::string replyy = "-ERR Protocol error: " + request.error + "\r\n";
-            if(replyy.size() > max_pending_output - client.output.size()){
-                std::cerr << "Client output buffer limit reached\n";
-                return false;
-            }
             client.output += replyy;
             client.closed_after_reply = true;
             return true;// if we return false, then that will immideatly remove this client, that's why return true
@@ -109,11 +118,6 @@ bool process_input(Client& client, storage::Database& database,
         if(!aof.append_after_command(request.arguments, reply, database, aof_error)){
             std::cerr << aof_error << '\n';
             aof_failed = true;
-            return false;
-        }
-
-        if (reply.size() > max_pending_output - client.output.size()) {
-            std::cerr << "Client output buffer limit reached\n";
             return false;
         }
 
@@ -148,9 +152,11 @@ bool send_pending(Client& client) {
 
 // Watch for writes only while a reply is queued, and stop watching reads after EOF.
 bool update_client_events(int epoll_fd, Client& client) {
-    std::uint32_t wanted = (client.read_closed || client.closed_after_reply) ? 0U : static_cast<std::uint32_t>(EPOLLIN);
+    std::uint32_t wanted = (client.read_closed || client.closed_after_reply || client.input_paused) ? 0U : static_cast<std::uint32_t>(EPOLLIN);
     
-    if (!client.output.empty()) {
+    // A paused client also waits for EPOLLOUT: the next one after its output has
+    // drained lets the event handler resume it, even if the output is already empty.
+    if (!client.output.empty() || client.input_paused) {
         wanted |= EPOLLOUT;
     }
 
@@ -193,7 +199,8 @@ Two things happen here:
 bool send_after_flush(int epoll_fd, Client& client) {
     client.awaiting_flush = false;
     if(!send_pending(client)) return true;
-    if((client.read_closed || client.closed_after_reply) && client.output.empty()) return true;
+    if((client.read_closed || client.closed_after_reply) && client.output.empty() &&
+       !client.input_paused) return true;// a paused client still has requests to run
     return !update_client_events(epoll_fd, client);// EPOLLOUT only if the kernel buffer was full
 }
 
@@ -421,16 +428,14 @@ class IoWorker {
             std::size_t commands_this_batch = 0;
             std::string reply;
 
-            while(commands_this_batch < max_commands_per_batch){
+            // stop at max_pending_output: the client is then paused (see input_paused below)
+            while(commands_this_batch < max_commands_per_batch &&
+                  client.output.size() + reply.size() < max_pending_output){
                 auto parsed = protocol::parse_request(client.input, consumed);
                 if(parsed.status == protocol::ParseStatus::incomplete) break;
 
                 if(parsed.status == protocol::ParseStatus::invalid){
                     reply += "-ERR Protocol error: " + parsed.error + "\r\n";
-                    if(reply.size() > max_pending_output - client.output.size()){
-                        std::cerr << "Client output buffer limit reached\n";
-                        return false;
-                    }
                     client.output += reply;
                     client.input.clear();
                     client.closed_after_reply = true;
@@ -459,18 +464,15 @@ class IoWorker {
                 }
 
                 reply += command_reply;
-                if(reply.size() > max_pending_output - client.output.size()){
-                    std::cerr << "Client output buffer limit reached\n";
-                    return false;
-                }
                 consumed += parsed.consumed;
                 commands_this_batch++;
             }
 
-            if(consumed == 0) return true;
+            if(consumed == 0) break;
             client.output += reply;
             client.input.erase(0, consumed);
         }
+        client.input_paused = client.output.size() >= max_pending_output;// see max_pending_output
         return true;
     }
 
@@ -481,7 +483,14 @@ class IoWorker {
         bool remove = (events & EPOLLERR) != 0;
         const std::size_t output_before = client.output.size();// to notice new replies below
 
-        if(!remove && !client.read_closed &&
+        // Paused earlier (see max_pending_output) and its output has drained since: run
+        // the requests that are already buffered, then read again as usual.
+        if(!remove && client.input_paused && client.output.size() < max_pending_output){
+            client.input_paused = false;
+            if(!process_input(client)) remove = true;
+        }
+
+        if(!remove && !client.read_closed && !client.input_paused &&
            !client.closed_after_reply && (events & (EPOLLIN | EPOLLHUP)) != 0){
 
             int reads_this_turn = 0;
@@ -504,7 +513,7 @@ class IoWorker {
                         break;
                     }
 
-                    if(client.closed_after_reply) break;
+                    if(client.closed_after_reply || client.input_paused) break;
                 } 
                 else if(received == 0){
                     client.read_closed = true;
@@ -532,7 +541,7 @@ class IoWorker {
         if(!remove && !client.awaiting_flush && (events & EPOLLOUT) != 0) remove = !send_pending(client);
 
         if((client.read_closed || client.closed_after_reply) &&
-           client.output.empty()) remove = true;
+           client.output.empty() && !client.input_paused) remove = true;
 
         // A waiting client is sent to and re-registered in flush_and_send(); doing it here
         // too would add EPOLLOUT now and remove it again a moment later.
@@ -1049,7 +1058,14 @@ int run_server(std::uint16_t port, const std::string& aof_path,
             bool remove = (ready_event.events & EPOLLERR) != 0;
             const std::size_t output_before = client.output.size();// to notice new replies below
 
-            if (!remove && !client.read_closed &&
+            // Same as in IoWorker::handle_client_event(): resume a paused client once
+            // its output has drained.
+            if (!remove && client.input_paused && client.output.size() < max_pending_output) {
+                client.input_paused = false;
+                if (!process_input(client, database, aof, aof_failed)) remove = true;
+            }
+
+            if (!remove && !client.read_closed && !client.input_paused &&
                 (ready_event.events & (EPOLLIN | EPOLLHUP)) != 0 && !client.closed_after_reply) {
                 // At most four successful reads per event so other clients get time.
                 int reads_this_turn = 0;
@@ -1068,7 +1084,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
                             remove = true;
                             break;
                         }
-                        if(client.closed_after_reply) break;
+                        if(client.closed_after_reply || client.input_paused) break;
                     } 
                     else if (received == 0) {
                         client.read_closed = true;
@@ -1095,7 +1111,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
             if (!remove && !client.awaiting_flush && (ready_event.events & EPOLLOUT) != 0) {
                 remove = !send_pending(client);
             }
-            if (client.read_closed && client.output.empty()) {
+            if (client.read_closed && client.output.empty() && !client.input_paused) {
                 remove = true;
             }
             if(client.closed_after_reply && client.output.empty()){

@@ -192,9 +192,11 @@ fresh clone does not contain the reference Redis binary.
 6. Run `ctest`, then try the `redis-cli` commands above.
 
 The parser allows up to 1024 arguments and a 64 KiB bulk string. Each client
-has 128 KiB pending-input and pending-output limits, enough for one maximum
-bulk string plus RESP framing. The server closes a client that exceeds a
-buffer limit or sends invalid RESP. The loop accepts at most 16 connections
+has a 128 KiB pending-input limit, enough for one maximum bulk string plus
+RESP framing. Replies of any size are queued in full; once a client's queued
+output reaches 128 KiB, the server pauses that client (runs none of its further
+requests and stops reading it) until the output drains. The server closes a
+client that exceeds the input limit or sends invalid RESP. The loop accepts at most 16 connections
 and performs at most four successful reads per client event before handling
 other ready events. Parallel command execution and full Redis compatibility
 are future steps.
