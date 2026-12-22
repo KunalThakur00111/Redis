@@ -1,6 +1,7 @@
 #include "aof.h"
 
 #include "../commands/command_handler.h"
+#include "../commands/command_table.h"// which commands write, and where their keys are
 #include "../protocol/resp_parser.h"
 #include "../storage/database.h"
 #include "snapshot.h"// write_rewrite_files() encodes the snapshot that matches the rewritten AOF
@@ -54,27 +55,12 @@ std::size_t checkpoint_frame_size() {
 }
 
 std::vector<std::string> affected_keys(const std::vector<std::string>& arguments) {
-    std::vector<std::string> keys;
-    if(arguments.empty()) return keys;
-    const std::string name = uppercase_ascii(arguments[0]);
-
-    if(name == "MSET"){
-        for(std::size_t i = 1; i + 1 < arguments.size(); i += 2) keys.push_back(arguments[i]);
-    } 
-    else if(name == "DEL"){
-        for(std::size_t i = 1; i < arguments.size(); i++) keys.push_back(arguments[i]);
-    } 
-    else if(arguments.size() >= 2 &&
-              (name == "SET" || name == "GETDEL" || name == "INCR" ||
-               name == "DECR" || name == "INCRBY" || name == "DECRBY" ||
-               name == "EXPIRE" || name == "PEXPIRE" || name == "EXPIREAT" ||
-               name == "PEXPIREAT" || name == "PERSIST" ||
-               name == "LPUSH" || name == "RPUSH" || name == "LPOP" ||
-               name == "RPOP" || name == "HSET" || name == "HDEL" ||
-               name == "SADD" || name == "SREM")){
-        keys.push_back(arguments[1]);
-    }
-    return keys;
+    if(arguments.empty()) return {};
+    // The command table says which commands write and where their keys are, so a new
+    // write command is logged as soon as it is marked write there.
+    const commands::Command* command = commands::find_command(uppercase_ascii(arguments[0]));
+    if(command == nullptr || !(command->flags & commands::write)) return {};
+    return commands::command_keys(*command, arguments);
 }
 
 std::string snapshot_keys(const std::vector<std::string>& keys, storage::Database& database) {
@@ -232,10 +218,11 @@ void append_command_vector(std::string& output, const std::vector<std::string>& 
 Container writes whose result depends only on the key's value before the command, so
 replaying the command itself on that same value gives the same result. (SET and INCR are
 left out: their whole-value record is already about as small as the command.)
+They are marked short_aof in the command table.
 */
 bool logs_as_command(const std::string& name) {
-    return name == "LPUSH" || name == "RPUSH" || name == "LPOP" || name == "RPOP" ||
-           name == "HSET" || name == "HDEL" || name == "SADD" || name == "SREM";
+    const commands::Command* command = commands::find_command(name);
+    return command != nullptr && (command->flags & commands::short_aof);
 }
 
 // "DEL key" for every key that expired since the last record (see Database::expired_keys),

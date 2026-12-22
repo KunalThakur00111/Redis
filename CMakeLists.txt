@@ -51,6 +51,16 @@ if(BUILD_TESTING)
     target_link_options(aof-sync-test PRIVATE -Wl,--wrap=fdatasync)
     add_test(NAME aof-sync COMMAND aof-sync-test)
 
+    add_executable(command-table-test# every write command must survive a restart
+        tests/command_table_test.cpp
+        src/commands/command_handler.cpp
+        src/protocol/resp_writer.cpp
+    )
+    target_compile_options(command-table-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME command-table COMMAND command-table-test $<TARGET_FILE:redis-server>)
+    add_test(NAME command-table-single-thread
+        COMMAND command-table-test $<TARGET_FILE:redis-server> --io-threads 1)
+
     add_executable(socket-commands-test tests/socket_commands_test.cpp)
     add_executable(aof-restart-test
         tests/aof_restart_test.cpp
