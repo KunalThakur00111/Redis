@@ -187,13 +187,10 @@ bool read_entry(Reader& reader, storage::Entry& entry, std::string& error) {
 
 std::string encode_snapshot(const storage::Database& database, std::uint64_t aof_offset) {
 
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-
-    std::uint64_t count = 0;
-    for(const auto& item : database.values){
-        if(!item.second.expires_at_ms || *item.second.expires_at_ms > now_ms) count++;
-    }
+    // Like Redis, keys that have expired but were not deleted yet are saved too, with
+    // their deadline: the AOF records after this snapshot may still change them, and
+    // their "DEL key" comes later in the AOF.
+    const std::uint64_t count = database.values.size();
 
     std::string output(magic);
     append_unsigned(output, version, 4);
@@ -202,7 +199,6 @@ std::string encode_snapshot(const storage::Database& database, std::uint64_t aof
 
     for(const auto& item : database.values){
         const storage::Entry& entry = item.second;
-        if(entry.expires_at_ms && *entry.expires_at_ms <= now_ms) continue;
 
         append_string(output, item.first);// key
         if(const auto* value = std::get_if<std::string>(&entry.value)){
@@ -296,7 +292,6 @@ bool decode_snapshot(std::string_view data, storage::Database& database,
         return false;
     }
 
-    restored.expire_some(restored.expiring_keys.size());
     database = std::move(restored);
     aof_offset = checkpoint;
     error.clear();

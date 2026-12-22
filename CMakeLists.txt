@@ -63,11 +63,12 @@ if(BUILD_TESTING)
     )
     add_executable(io-threads-test tests/io_threads_test.cpp)
     add_executable(aof-rewrite-test tests/aof_rewrite_test.cpp)# background snapshot shrinks the AOF
+    add_executable(aof-short-record-test tests/aof_short_record_test.cpp)# container writes logged as commands
     add_executable(differential-ping-test tests/differential_ping_test.cpp)
     add_executable(io-threads-bench benchmarks/io_threads.cpp)
     add_executable(command-latency-bench benchmarks/command_latency.cpp)
     foreach(target socket-commands-test aof-restart-test aof-sigint-test runtime-snapshot-test io-threads-test aof-rewrite-test
-                   differential-ping-test io-threads-bench command-latency-bench)
+                   aof-short-record-test differential-ping-test io-threads-bench command-latency-bench)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
         target_link_libraries(${target} PRIVATE Threads::Threads)
     endforeach()
@@ -102,4 +103,8 @@ if(BUILD_TESTING)
         COMMAND aof-rewrite-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME aof-rewrite-always
         COMMAND aof-rewrite-test $<TARGET_FILE:redis-server> --aof-fsync always)
+    add_test(NAME aof-short-record
+        COMMAND aof-short-record-test $<TARGET_FILE:redis-server>)
+    add_test(NAME aof-short-record-single-thread
+        COMMAND aof-short-record-test $<TARGET_FILE:redis-server> --io-threads 1)
 endif()

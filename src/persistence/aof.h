@@ -30,6 +30,8 @@ class Aof {
         std::uint64_t appended_records_ = 0;
         std::string pending_;// framed records appended by commands but not yet written to fd_.
         //                      flush_pending() writes them all with one write() call.
+        bool log_as_command_ = false;// set by note_before_command(): the next record may be the
+        //                              command itself instead of the key's whole value
 
         std::mutex sync_mutex_;// protect the field shared by event loop and worker
         std::condition_variable sync_cv_;// let the worker sleep and lets a write or shutdown wake it
@@ -51,9 +53,20 @@ class Aof {
                             std::string& error, std::uint64_t snapshot_offset = 0,
                             std::string_view snapshot_checksum = {});
                             
+        // Call just BEFORE executing a command (under the same lock as the
+        // append_after_command() that follows). For LPUSH, RPUSH, LPOP, RPOP, HSET, HDEL,
+        // SADD and SREM on a key that exists (with or without an expiry), the record is
+        // then the command itself (a few bytes) instead of the key's whole value.
+        void note_before_command(const std::vector<std::string>& arguments,
+                                 const storage::Database& database);
+
         bool append_after_command(const std::vector<std::string>& arguments,
                                 const std::string& reply, storage::Database& database,
                                 std::string& error);
+
+        // Logs "DEL key" for keys that expired outside a command (expire_some()).
+        // Call under the same lock, right after the deletion.
+        bool append_expired(storage::Database& database, std::string& error);
 
         bool current_offset(std::uint64_t& offset, std::string& error) const;
         std::uint64_t appended_records() const { return appended_records_; }

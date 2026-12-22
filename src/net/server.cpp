@@ -103,6 +103,7 @@ bool process_input(Client& client, storage::Database& database,
             return true;// if we return false, then that will immideatly remove this client, that's why return true
         }
 
+        aof.note_before_command(request.arguments, database);// see Aof::note_before_command()
         std::string reply = commands::execute_command(request.arguments, database);
         std::string aof_error;
         if(!aof.append_after_command(request.arguments, reply, database, aof_error)){
@@ -440,6 +441,8 @@ class IoWorker {
                 std::string command_reply;
                 {
                     std::lock_guard<std::mutex> lock(direct_execution_.mutex);
+                    direct_execution_.aof.note_before_command(// see Aof::note_before_command()
+                        parsed.arguments, direct_execution_.database);
                     command_reply = commands::execute_command(
                         parsed.arguments, direct_execution_.database);
 
@@ -795,6 +798,12 @@ int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
 
         std::lock_guard<std::mutex> lock(direct_execution.mutex);
         database.expire_some(16);
+        std::string expire_error;
+        if(!direct_execution.aof.append_expired(database, expire_error)){// "DEL key" for each expired key
+            std::cerr << expire_error << '\n';
+            exit_status = 1;
+            break;
+        }
     }
 
     stop_requested.store(true, std::memory_order_relaxed);
@@ -1128,6 +1137,11 @@ int run_server(std::uint16_t port, const std::string& aof_path,
             break;
         }
         database.expire_some(16);
+        if(!aof.append_expired(database, aof_error)){// "DEL key" for each expired key
+            std::cerr << aof_error << '\n';
+            exit_status = 1;
+            break;
+        }
     }
     
     close_clients(clients);

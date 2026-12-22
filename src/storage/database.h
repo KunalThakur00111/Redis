@@ -45,6 +45,19 @@ struct Database {
     std::unordered_map<std::string, std::size_t> expiry_positions;// there positions, expiring_keys[expiry_positions[key]] == key
     std::size_t expiry_cursor=0;
 
+    /*
+    Expiry follows the same rules as real Redis, so that replaying the AOF always
+    rebuilds exactly the data that was in memory:
+    - loading: true while the AOF is replayed. Nothing expires then: replay applies
+      the file exactly as written, whatever the clock says. Expired keys are removed
+      after loading, like any other expired key.
+    - expired_keys: every key deleted BECAUSE ITS TIME RAN OUT (not DEL, PERSIST, SET
+      ...) is added here. The AOF writes "DEL key" for each one, before the record of
+      the command that caused it, so the file keeps the same order as memory.
+    */
+    bool loading = false;
+    std::vector<std::string> expired_keys;
+
     // Add a key to the expiry index once.
     void track_expiry(const std::string& key) {
         if (expiry_positions.find(key) != expiry_positions.end()) return;
@@ -78,12 +91,14 @@ struct Database {
         if(found==values.end() || !found->second.expires_at_ms){
             return found;
         }
+        if(loading) return found;// replay never expires a key (see loading above)
         
         const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         
         if(*found->second.expires_at_ms<=now_ms){
             erase_entry(found);
+            expired_keys.push_back(key);// the AOF logs "DEL key" for this expiry
             return values.end();
         }
         return found;
@@ -117,7 +132,7 @@ struct Database {
         const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
-        if(deadline_ms<=now_ms){
+        if(deadline_ms<=now_ms && !loading){// while loading, keep it (see loading above)
             erase_entry(found);
         }
         else{
@@ -134,7 +149,7 @@ struct Database {
             const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
 
-            if (*deadline_ms <= now_ms) {
+            if (*deadline_ms <= now_ms && !loading) {// while loading, keep it (see loading above)
                 values.erase(key);
             } else {
                 track_expiry(key);
@@ -162,6 +177,7 @@ struct Database {
         }
 
         erase_entry(found);
+        expired_keys.push_back(key);// the AOF logs "DEL key" for this expiry
         return -2;
     }
 

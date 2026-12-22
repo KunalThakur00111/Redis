@@ -228,6 +228,25 @@ void append_command_vector(std::string& output, const std::vector<std::string>& 
     }
 }
 
+/*
+Container writes whose result depends only on the key's value before the command, so
+replaying the command itself on that same value gives the same result. (SET and INCR are
+left out: their whole-value record is already about as small as the command.)
+*/
+bool logs_as_command(const std::string& name) {
+    return name == "LPUSH" || name == "RPUSH" || name == "LPOP" || name == "RPOP" ||
+           name == "HSET" || name == "HDEL" || name == "SADD" || name == "SREM";
+}
+
+// "DEL key" for every key that expired since the last record (see Database::expired_keys),
+// and empties that list.
+std::string take_expired_deletions(storage::Database& database) {
+    std::string output;
+    for(const auto& key : database.expired_keys) append_command(output, {"DEL", key});
+    database.expired_keys.clear();
+    return output;
+}
+
 // The parser accepts at most 1024 arguments per command, so a big list, hash or set
 // is rewritten as several commands of at most this many arguments each.
 constexpr std::size_t max_rewrite_arguments = 1000;
@@ -426,6 +445,13 @@ bool Aof::open_and_replay(const std::string& path, storage::Database& database,
         }
     }
 
+    // Replay applies the file exactly as written: no key expires until it is done.
+    struct LoadingGuard {
+        storage::Database& database;
+        ~LoadingGuard(){ database.loading = false; }
+    } loading_guard{database};
+    database.loading = true;
+
     while(true){
         char header[8];
         const ssize_t header_size = read_up_to(fd_, header, sizeof(header));
@@ -482,17 +508,49 @@ bool Aof::open_and_replay(const std::string& path, storage::Database& database,
     return true;
 }
 
+void Aof::note_before_command(const std::vector<std::string>& arguments,
+                              const storage::Database& database) {
+    log_as_command_ = false;
+    if(fd_ < 0 || arguments.size() < 2 || !logs_as_command(uppercase_ascii(arguments[0]))) return;
+
+    /*
+    A key that exists now gets the short record, with or without an expiry. This is
+    safe because replay never expires a key (Database::loading) and every expiry is
+    logged as "DEL key" when it happens (Database::expired_keys): replay then reaches
+    this command with exactly the value that was in memory.
+    If the key's deadline passes during this very command, the command first deletes
+    it ("DEL key" is logged first), then creates a new key: replay does the same.
+    A new key keeps the whole-value record: it is small anyway.
+    */
+    log_as_command_ = database.values.find(arguments[1]) != database.values.end();
+}
+
 bool Aof::append_after_command(const std::vector<std::string>& arguments,
                                const std::string& reply, storage::Database& database,
                                std::string& error) {
 
-    if(!check_sync_error(error)) return false;
-    if(fd_ < 0 || reply.empty() || reply[0] == '-') return true;
-    const auto keys = affected_keys(arguments);
-    if(keys.empty()) return true;
+    const bool log_as_command = log_as_command_;
+    log_as_command_ = false;// it only applies to the command that note_before_command() saw
 
-    const std::string record = snapshot_keys(keys, database);
-    if(record.empty() || record.size() > max_record_size){
+    // Keys that expired during this command (even a GET) come first, in the same record:
+    // in memory they were deleted before this command changed anything.
+    std::string record = take_expired_deletions(database);
+
+    if(!check_sync_error(error)) return false;
+    if(fd_ < 0) return true;
+    const bool changed = !reply.empty() && reply[0] != '-';
+    const auto keys = changed ? affected_keys(arguments) : std::vector<std::string>{};
+
+    if(keys.empty()){
+        // nothing more to log
+    } else if(log_as_command){
+        append_command_vector(record, arguments);// e.g. LPUSH k x: a few bytes, not the whole list
+    } else {
+        record += snapshot_keys(keys, database);
+        database.expired_keys.clear();// snapshot_keys() already starts each key with DEL
+    }
+    if(record.empty()) return true;
+    if(record.size() > max_record_size){
         error = "AOF record exceeds the 64 MiB limit";
         return false;
     }
@@ -507,6 +565,24 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
     (plus at most one fdatasync) in flush_pending(). The write()/sync code that was
     here moved there unchanged.
     */
+    pending_.append(header, sizeof(header));
+    pending_ += record;
+    appended_records_++;
+    return true;
+}
+
+bool Aof::append_expired(storage::Database& database, std::string& error) {
+    const std::string record = take_expired_deletions(database);
+    if(!check_sync_error(error)) return false;
+    if(fd_ < 0 || record.empty()) return true;
+    if(record.size() > max_record_size){
+        error = "AOF record exceeds the 64 MiB limit";
+        return false;
+    }
+    char header[8];
+    encode_length(header, record.size());
+    // Buffered like a command's record; the next flush_pending() writes it. If the
+    // server crashes before that, replay keeps the key and it simply expires again.
     pending_.append(header, sizeof(header));
     pending_ += record;
     appended_records_++;
@@ -764,13 +840,10 @@ bool write_rewrite_files(const storage::Database& database, const std::string& r
     }
     RewriteWriter writer{fd, {}, {}};
 
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-
-    // Part 1: commands that rebuild every live key. Expired keys are skipped, which
-    // is one of the ways the new file ends up smaller than the old one.
+    // Part 1: commands that rebuild every key. Like Redis, a key that has expired but
+    // was not deleted yet is kept, with its deadline: records after the fork may
+    // still change it, and its "DEL key" comes later in the AOF tail.
     for(const auto& item : database.values){
-        if(item.second.expires_at_ms && *item.second.expires_at_ms <= now_ms) continue;
         if(!rewrite_key(writer, item.first, item.second, error)){
             close(fd);
             return false;

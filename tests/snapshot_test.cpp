@@ -45,9 +45,12 @@ int main() {
         check(persistence::decode_snapshot(encoded, restored, offset, error),
               "snapshot did not decode");
         check(offset == 12345, "AOF checkpoint was not restored");
-        check(restored.values.size() == 4 && restored.values.count("stale") == 0 &&
-              restored.values.count("expired") == 0,
-              "snapshot did not replace the database or skip expired keys");
+        // Like Redis, a key that expired but was not deleted yet is kept, with its
+        // deadline: its "DEL key" comes later in the AOF.
+        check(restored.values.size() == 5 && restored.values.count("stale") == 0 &&
+              restored.values.at("expired").expires_at_ms == now_ms - 1000 &&
+              restored.expiry_positions.count("expired") == 1,
+              "snapshot did not replace the database or keep expired keys");
         check(std::get<std::string>(restored.values.at(binary_key).value) == binary_value,
               "binary string did not round-trip");
         check(std::get<std::deque<std::string>>(restored.values.at("list").value) ==
@@ -67,7 +70,7 @@ int main() {
         damaged[damaged.size() / 2] ^= 1;
         check(!persistence::decode_snapshot(damaged, restored, offset, error),
               "damaged snapshot was accepted");
-        check(restored.values.size() == 4 && offset == 12345,
+        check(restored.values.size() == 5 && offset == 12345,
               "damaged snapshot changed the destination");
 
         for(std::size_t length = 0; length < encoded.size(); length++){
@@ -75,7 +78,7 @@ int main() {
                       std::string_view(encoded.data(), length), restored, offset, error),
                   "truncated snapshot was accepted");
         }
-        check(restored.values.size() == 4 && offset == 12345,
+        check(restored.values.size() == 5 && offset == 12345,
               "truncated snapshot changed the destination");
 
         std::cout << "Snapshot tests passed\n";
