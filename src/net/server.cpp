@@ -866,6 +866,12 @@ int run_server(std::uint16_t port, const std::string& aof_path,
         std::cerr << "SIGINT handler setup failed: " << errno << '\n';
         return 1;
     }
+    // SIGTERM is what kill, systemctl stop and docker stop send: shut down the same
+    // clean way as Ctrl+C (sync the AOF, save the shutdown snapshot), as Redis does.
+    if(sigaction(SIGTERM, &interrupt_action, nullptr) < 0){
+        std::cerr << "SIGTERM handler setup failed: " << errno << '\n';
+        return 1;
+    }
 
     std::string aof_error;
     std::string snapshot_data;

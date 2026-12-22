@@ -79,8 +79,9 @@ By default the server listens on `0.0.0.0:6379`, meaning all IPv4 network
 interfaces. `--port` accepts a number from 1 to 65535.
 Local clients can use `127.0.0.1`; clients on other devices should use this
 Linux machine's network IP address. The server currently has no authentication,
-so only expose the selected port on a network you trust. Ctrl+C exits through
-cleanup and attempts to sync pending AOF writes before the process exits.
+so only expose the selected port on a network you trust. Ctrl+C (SIGINT) and
+`kill` (SIGTERM) both exit through cleanup and attempt to sync pending AOF
+writes before the process exits.
 If the selected port is already occupied, stop the process using that port
 before starting this one.
 

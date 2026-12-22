@@ -200,9 +200,19 @@ public:
         TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
 
+    // Like interrupt(), with SIGTERM (what kill and systemctl stop send).
+    void terminate() {
+        if(pid_ < 0) throw std::runtime_error("server already exited");
+        if(kill(pid_, SIGTERM) < 0) throw std::runtime_error("SIGTERM failed");
+        int status = wait_for_exit(5000);
+        TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+
+    // A crash: SIGKILL cannot be caught, so the server gets no chance to clean up.
+    // (SIGTERM is a clean shutdown now, like SIGINT.)
     void stop() noexcept {
         if(pid_ < 0) return;
-        kill(pid_, SIGTERM);
+        kill(pid_, SIGKILL);
         for(int attempt = 0; attempt < 200; attempt++){
             int status = 0;
             pid_t result = waitpid(pid_, &status, WNOHANG);

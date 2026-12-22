@@ -93,7 +93,7 @@ int main(int argc, char* argv[]) {
             TEST_CHECK(test::exchange_request(server.port(), {"SET", "after", "late"}) == "+OK\r\n");
             counter += pipeline(server.port(), test::request({"INCR", "counter"}), 10, ":");
 
-            server.stop();// SIGTERM: no shutdown snapshot, like a crash
+            server.stop();// SIGKILL: no shutdown snapshot, like a crash
         }
 
         // Fast path: snapshot + AOF tail.

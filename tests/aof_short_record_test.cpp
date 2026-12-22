@@ -138,7 +138,7 @@ int main(int argc, char* argv[]) {
             TEST_CHECK(count_deletions(aof_path, "read") == 2);
             TEST_CHECK(count_deletions(aof_path, "swept") == 2);
 
-            server.stop();// SIGTERM: no shutdown snapshot, the AOF alone must rebuild everything
+            server.stop();// SIGKILL: no shutdown snapshot, the AOF alone must rebuild everything
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
 
