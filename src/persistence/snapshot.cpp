@@ -1,6 +1,7 @@
 #include "snapshot.h"
 
 #include "../storage/database.h"
+#include "../storage/overloaded.h"// one case per value type, checked by the compiler
 
 #include <chrono>
 #include <cerrno>
@@ -18,12 +19,21 @@
 #include <utility>
 #include <variant>
 #include <bit>
+#include <type_traits>
 
 namespace persistence {
 namespace {
 
 constexpr std::string_view magic = "MRSNAP";// when loading they help identify weather the input looks like one of our snapshots.
 constexpr std::uint64_t version = 1;
+
+// The one-byte type number each value type has in the file. A type with no number here
+// does not compile: encode_snapshot() and read_value_of_type() check it.
+template<class T> constexpr std::uint64_t snapshot_type_tag = 0;
+template<> constexpr std::uint64_t snapshot_type_tag<std::string> = 1;
+template<> constexpr std::uint64_t snapshot_type_tag<std::deque<std::string>> = 2;
+template<> constexpr std::uint64_t snapshot_type_tag<storage::Hash> = 3;
+template<> constexpr std::uint64_t snapshot_type_tag<storage::Set> = 4;
 
 void append_unsigned(std::string& output, std::uint64_t value, std::size_t bytes) {
     for(std::size_t i = 0; i < bytes; i++){
@@ -91,6 +101,92 @@ public:
     }
 };
 
+// One read_value() per value type: the bytes after the type number and expiry.
+bool read_value(Reader& reader, std::string& value, std::string& error) { // key type is string
+    if(!reader.read_string(value)){
+        error = "Snapshot string is incomplete";
+        return false;
+    }
+    return true;
+}
+
+bool read_value(Reader& reader, std::deque<std::string>& list, std::string& error) { // key type is list
+    // next 8 bytes stores how many elements it contains
+    std::uint64_t count;
+    if(!reader.read_unsigned(count, 8) || count > reader.remaining() / 8){//each element needs at least 8 bytes for its length
+        error = "Snapshot list is invalid";
+        return false;
+    }
+
+    for(std::uint64_t i = 0; i < count; i++){
+        std::string element;
+        if(!reader.read_string(element)){
+            error = "Snapshot list is incomplete";
+            return false;
+        }
+        list.push_back(std::move(element));
+    }
+    return true;
+}
+
+bool read_value(Reader& reader, storage::Hash& hash, std::string& error) {// type 3 is hash
+    std::uint64_t count;
+    if(!reader.read_unsigned(count, 8) || count > reader.remaining() / 16){// each pair contains two strings, that's why 16
+        error = "Snapshot hash is invalid";
+        return false;
+    }
+    for(std::uint64_t i = 0; i < count; i++){
+        std::string field;
+        std::string value;
+        if(!reader.read_string(field) || !reader.read_string(value) ||
+           !hash.emplace(std::move(field), std::move(value)).second){
+            error = "Snapshot hash field is invalid";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool read_value(Reader& reader, storage::Set& set, std::string& error) {// type 4 is set
+    std::uint64_t count;
+    if(!reader.read_unsigned(count, 8) || count > reader.remaining() / 8){
+        error = "Snapshot set is invalid";
+        return false;
+    }
+    for(std::uint64_t i = 0; i < count; i++){
+        std::string member;
+        if(!reader.read_string(member) || !set.insert(std::move(member)).second){
+            error = "Snapshot set member is invalid";
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+Finds the value type whose snapshot_type_tag is `type` by trying each type the variant
+can hold, in order (I = 0, 1, 2, ...), and reads it with its read_value(). Written as a
+compile-time loop so a new type is tried automatically; if it has no read_value() or
+no tag, this does not compile.
+*/
+template<std::size_t I = 0>
+bool read_value_of_type(std::uint64_t type, Reader& reader, storage::Entry& entry,
+                        std::string& error) {
+    using Value = decltype(storage::Entry::value);
+    if constexpr (I == std::variant_size_v<Value>) {
+        error = "Snapshot value type is unsupported";
+        return false;
+    } else {
+        using T = std::variant_alternative_t<I, Value>;
+        static_assert(snapshot_type_tag<T> != 0, "give this value type a snapshot_type_tag");
+        if(type != snapshot_type_tag<T>) return read_value_of_type<I + 1>(type, reader, entry, error);
+        T value;
+        if(!read_value(reader, value, error)) return false;
+        entry.value = std::move(value);
+        return true;
+    }
+}
+
 bool read_entry(Reader& reader, storage::Entry& entry, std::string& error) {
     std::uint64_t type;
     std::uint64_t has_expiry;
@@ -111,76 +207,7 @@ bool read_entry(Reader& reader, storage::Entry& entry, std::string& error) {
         entry.expires_at_ms = deadline;
     }
 
-    if(type == 1){ // key type is string
-        std::string value;
-        if(!reader.read_string(value)){
-            error = "Snapshot string is incomplete";
-            return false;
-        }
-        entry.value = std::move(value);
-    } 
-
-    else if(type == 2){ // key type is list
-        // next 8 bytes stores how many elements it contains
-        std::uint64_t count;
-        if(!reader.read_unsigned(count, 8) || count > reader.remaining() / 8){//each element needs at least 8 bytes for its length
-            error = "Snapshot list is invalid";
-            return false;
-        }
-
-        std::deque<std::string> list;
-        for(std::uint64_t i = 0; i < count; i++){
-            std::string element;
-            if(!reader.read_string(element)){
-                error = "Snapshot list is incomplete";
-                return false;
-            }
-            list.push_back(std::move(element));
-        }
-        entry.value = std::move(list);
-    } 
-
-    else if(type == 3){// type 3 is hash
-        std::uint64_t count;
-        if(!reader.read_unsigned(count, 8) || count > reader.remaining() / 16){// each pair contains two strings, that's why 16
-            error = "Snapshot hash is invalid";
-            return false;
-        }
-        storage::Hash hash;
-        for(std::uint64_t i = 0; i < count; i++){
-            std::string field;
-            std::string value;
-            if(!reader.read_string(field) || !reader.read_string(value) ||
-               !hash.emplace(std::move(field), std::move(value)).second){
-                error = "Snapshot hash field is invalid";
-                return false;
-            }
-        }
-        entry.value = std::move(hash);
-    } 
-
-    else if(type == 4){// type 4 is set
-        std::uint64_t count;
-        if(!reader.read_unsigned(count, 8) || count > reader.remaining() / 8){
-            error = "Snapshot set is invalid";
-            return false;
-        }
-        storage::Set set;
-        for(std::uint64_t i = 0; i < count; i++){
-            std::string member;
-            if(!reader.read_string(member) || !set.insert(std::move(member)).second){
-                error = "Snapshot set member is invalid";
-                return false;
-            }
-        }
-        entry.value = std::move(set);
-    } 
-
-    else {
-        error = "Snapshot value type is unsupported";
-        return false;
-    }
-    return true;
+    return read_value_of_type(type, reader, entry, error);
 }
 
 }
@@ -201,35 +228,35 @@ std::string encode_snapshot(const storage::Database& database, std::uint64_t aof
         const storage::Entry& entry = item.second;
 
         append_string(output, item.first);// key
-        if(const auto* value = std::get_if<std::string>(&entry.value)){
-            append_unsigned(output, 1, 1);
-            append_expiry(output, entry);
-            append_string(output, *value);
-        }
-
-        else if(const auto* list = std::get_if<std::deque<std::string>>(&entry.value)){
-            append_unsigned(output, 2, 1);
-            append_expiry(output, entry);
-            append_unsigned(output, list->size(), 8);
-            for(const auto& element : *list) append_string(output, element);
-        }
-
-        else if(const auto* hash = std::get_if<storage::Hash>(&entry.value)){
-            append_unsigned(output, 3, 1);
-            append_expiry(output, entry);
-            append_unsigned(output, hash->size(), 8);
-            for(const auto& field : *hash){
-                append_string(output, field.first);
-                append_string(output, field.second);
-            }
-        }
-
-        else if(const auto* set = std::get_if<storage::Set>(&entry.value)){
-            append_unsigned(output, 4, 1);
-            append_expiry(output, entry);
-            append_unsigned(output, set->size(), 8);
-            for(const auto& member : *set) append_string(output, member);
-        }
+        // One case per value type; a type without a case does not compile (see overloaded.h).
+        std::visit(storage::overloaded{
+            [&](const std::string& value){
+                append_unsigned(output, snapshot_type_tag<std::string>, 1);
+                append_expiry(output, entry);
+                append_string(output, value);
+            },
+            [&](const std::deque<std::string>& list){
+                append_unsigned(output, snapshot_type_tag<std::deque<std::string>>, 1);
+                append_expiry(output, entry);
+                append_unsigned(output, list.size(), 8);
+                for(const auto& element : list) append_string(output, element);
+            },
+            [&](const storage::Hash& hash){
+                append_unsigned(output, snapshot_type_tag<storage::Hash>, 1);
+                append_expiry(output, entry);
+                append_unsigned(output, hash.size(), 8);
+                for(const auto& field : hash){
+                    append_string(output, field.first);
+                    append_string(output, field.second);
+                }
+            },
+            [&](const storage::Set& set){
+                append_unsigned(output, snapshot_type_tag<storage::Set>, 1);
+                append_expiry(output, entry);
+                append_unsigned(output, set.size(), 8);
+                for(const auto& member : set) append_string(output, member);
+            },
+        }, entry.value);
     }
     append_unsigned(output, checksum(output), 4);
     return output;

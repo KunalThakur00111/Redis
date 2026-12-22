@@ -4,6 +4,7 @@
 #include "../commands/command_table.h"// which commands write, and where their keys are
 #include "../protocol/resp_parser.h"
 #include "../storage/database.h"
+#include "../storage/overloaded.h"// one case per value type, checked by the compiler
 #include "snapshot.h"// write_rewrite_files() encodes the snapshot that matches the rewritten AOF
 
 #include <algorithm>// std::min, used when copying the AOF tail in chunks
@@ -73,18 +74,21 @@ std::string snapshot_keys(const std::vector<std::string>& keys, storage::Databas
         if(found == database.values.end()) continue;
 
         const auto& entry = found->second;
-        if(const auto* value = std::get_if<std::string>(&entry.value)){
-            append_command(output, {"SET", key, *value});
-        }
-        else if(const auto* list = std::get_if<std::deque<std::string>>(&entry.value)){
-            for(const auto& element : *list) append_command(output, {"RPUSH", key, element});
-        } 
-        else if(const auto* hash = std::get_if<storage::Hash>(&entry.value)){
-            for(const auto& field : *hash) append_command(output, {"HSET", key, field.first, field.second});
-        } 
-        else if(const auto* set = std::get_if<storage::Set>(&entry.value)){
-            for(const auto& member : *set) append_command(output, {"SADD", key, member});
-        }
+        // One case per value type; a type without a case does not compile (see overloaded.h).
+        std::visit(storage::overloaded{
+            [&](const std::string& value){
+                append_command(output, {"SET", key, value});
+            },
+            [&](const std::deque<std::string>& list){
+                for(const auto& element : list) append_command(output, {"RPUSH", key, element});
+            },
+            [&](const storage::Hash& hash){
+                for(const auto& field : hash) append_command(output, {"HSET", key, field.first, field.second});
+            },
+            [&](const storage::Set& set){
+                for(const auto& member : set) append_command(output, {"SADD", key, member});
+            },
+        }, entry.value);
         if(entry.expires_at_ms){
             append_command(output, {"PEXPIREAT", key, std::to_string(*entry.expires_at_ms)});
         }
@@ -309,25 +313,30 @@ bool rewrite_key(RewriteWriter& writer, const std::string& key, const storage::E
         return true;
     };
 
-    if(const auto* value = std::get_if<std::string>(&entry.value)){
-        append_command(writer.record, {"SET", key, *value});
-    }
-    else if(const auto* list = std::get_if<std::deque<std::string>>(&entry.value)){
-        // RPUSH keeps the original order: element 0 is pushed first, so it ends up at the head.
-        if(!emit_batches("RPUSH", std::vector<std::string>(list->begin(), list->end()), 1)) return false;
-    }
-    else if(const auto* hash = std::get_if<storage::Hash>(&entry.value)){
-        std::vector<std::string> pairs;
-        pairs.reserve(hash->size() * 2);
-        for(const auto& field : *hash){
-            pairs.push_back(field.first);
-            pairs.push_back(field.second);
-        }
-        if(!emit_batches("HSET", pairs, 2)) return false;
-    }
-    else if(const auto* set = std::get_if<storage::Set>(&entry.value)){
-        if(!emit_batches("SADD", std::vector<std::string>(set->begin(), set->end()), 1)) return false;
-    }
+    // One case per value type; a type without a case does not compile (see overloaded.h).
+    const bool emitted = std::visit(storage::overloaded{
+        [&](const std::string& value){
+            append_command(writer.record, {"SET", key, value});
+            return true;
+        },
+        [&](const std::deque<std::string>& list){
+            // RPUSH keeps the original order: element 0 is pushed first, so it ends up at the head.
+            return emit_batches("RPUSH", std::vector<std::string>(list.begin(), list.end()), 1);
+        },
+        [&](const storage::Hash& hash){
+            std::vector<std::string> pairs;
+            pairs.reserve(hash.size() * 2);
+            for(const auto& field : hash){
+                pairs.push_back(field.first);
+                pairs.push_back(field.second);
+            }
+            return emit_batches("HSET", pairs, 2);
+        },
+        [&](const storage::Set& set){
+            return emit_batches("SADD", std::vector<std::string>(set.begin(), set.end()), 1);
+        },
+    }, entry.value);
+    if(!emitted) return false;
 
     if(entry.expires_at_ms){
         // An absolute time, so replaying it later still expires the key at the same moment.
