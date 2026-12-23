@@ -579,7 +579,9 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
     // verbatim_aof commands (LSET, SINTERSTORE, ...): replaying them gives the same result.
     bool logged_as_is = false;
     if(!log_instead.empty()){// even after an error reply: see PFADD on a corrupted value
-        for(const auto& instead : log_instead) append_command_vector(record, instead);
+        for(const auto& instead : log_instead){
+            if(!instead.empty()) append_command_vector(record, instead);// empty: log nothing
+        }
         logged_as_is = true;
     } else if(changed && !arguments.empty()){
         const commands::Command* command = commands::find_command(uppercase_ascii(arguments[0]));

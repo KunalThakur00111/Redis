@@ -122,6 +122,7 @@ std::mt19937_64& random_engine();
 bool valid_cursor(const std::string& text);
 std::string parse_element_scan(const std::vector<std::string>& arguments, bool allow_novalues, const std::string*& pattern, bool& novalues);
 std::string scan_reply(const std::vector<std::string>& elements);
+void log_deadline(storage::Database& database, const std::string& key, bool set, std::int64_t deadline_ms);
 
 // Used by more than one command file:
 /*

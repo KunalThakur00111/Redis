@@ -25,7 +25,7 @@ const Command command_table[] = {
     {"EXPIRE",         -3,  write,               1,  1,  1,  expire_command},
     {"PTTL",            2,  0,                   1,  1,  1,  pttl_command},
     {"TTL",             2,  0,                   1,  1,  1,  ttl_command},
-    {"PERSIST",         2,  write,               1,  1,  1,  persist_command},
+    {"PERSIST",         2,  write | verbatim_aof, 1,  1,  1,  persist_command},
     {"PEXPIRE",        -3,  write,               1,  1,  1,  pexpire_command},
     {"EXPIREAT",       -3,  write,               1,  1,  1,  expireat_command},
     {"PEXPIREAT",      -3,  write,               1,  1,  1,  pexpireat_command},

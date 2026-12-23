@@ -370,7 +370,10 @@ std::string getex_command(const std::string& name, const std::vector<std::string
     bool wrong_type = false;
     const std::string* value = find_value<std::string>(database, arguments[1], wrong_type);
     if (wrong_type) return wrong_type_error;
-    if (value == nullptr) return "$-1\r\n";
+    if (value == nullptr) {
+        log_deadline(database, arguments[1], false, 0);// no key: log nothing
+        return "$-1\r\n";
+    }
 
     std::int64_t deadline = 0;
     if (expire) {
@@ -380,8 +383,12 @@ std::string getex_command(const std::string& name, const std::vector<std::string
     const std::string reply = protocol::encode_bulk_string(*value);
     if (expire) {
         database.expires_at(arguments[1], deadline);// a past EXAT/PXAT deletes the key
+        log_deadline(database, arguments[1], true, deadline);
     } else if (persist) {
         database.persist(arguments[1]);
+        if (!database.loading) database.log_instead.push_back({"PERSIST", arguments[1]});
+    } else if (!database.loading) {
+        database.log_instead.push_back({});// no option: nothing changed, log nothing
     }
     return reply;
 }

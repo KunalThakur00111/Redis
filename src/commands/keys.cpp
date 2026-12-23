@@ -75,8 +75,9 @@ std::string expire_command([[maybe_unused]] const std::string& name,
     }
     const std::int64_t deadline_ms = seconds <= 0 ? now_ms : now_ms + seconds * 1000;
 
-    return protocol::encode_integer(
-        database.expires_at(arguments[1], deadline_ms) ? 1 : 0);
+    const bool set = database.expires_at(arguments[1], deadline_ms);
+    log_deadline(database, arguments[1], set, deadline_ms);
+    return protocol::encode_integer(set ? 1 : 0);
 }
 
 std::string pttl_command([[maybe_unused]] const std::string& name,
@@ -129,8 +130,9 @@ std::string pexpire_command([[maybe_unused]] const std::string& name,
     const std::int64_t deadline_ms =
         milliseconds <= 0 ? now_ms : now_ms + milliseconds;
 
-    return protocol::encode_integer(
-        database.expires_at(arguments[1], deadline_ms) ? 1 : 0);
+    const bool set = database.expires_at(arguments[1], deadline_ms);
+    log_deadline(database, arguments[1], set, deadline_ms);
+    return protocol::encode_integer(set ? 1 : 0);
 }
 
 std::string expireat_command([[maybe_unused]] const std::string& name,
@@ -149,8 +151,9 @@ std::string expireat_command([[maybe_unused]] const std::string& name,
     }
 
     const std::int64_t deadline_ms = unix_seconds * 1000;
-    return protocol::encode_integer(
-        database.expires_at(arguments[1], deadline_ms) ? 1 : 0);
+    const bool set = database.expires_at(arguments[1], deadline_ms);
+    log_deadline(database, arguments[1], set, deadline_ms);
+    return protocol::encode_integer(set ? 1 : 0);
 }
 
 std::string pexpireat_command([[maybe_unused]] const std::string& name,
@@ -164,8 +167,9 @@ std::string pexpireat_command([[maybe_unused]] const std::string& name,
         return "-ERR value is not an integer or out of range\r\n";
     }
 
-    return protocol::encode_integer(
-        database.expires_at(arguments[1], deadline_ms) ? 1 : 0);
+    const bool set = database.expires_at(arguments[1], deadline_ms);
+    log_deadline(database, arguments[1], set, deadline_ms);
+    return protocol::encode_integer(set ? 1 : 0);
 }
 
 std::string pexpiretime_command([[maybe_unused]] const std::string& name,

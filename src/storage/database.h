@@ -112,7 +112,8 @@ struct Database {
     std::vector<std::string> expired_keys;
     // A command whose effect cannot be replayed by running it again (SPOP picks random
     // members) puts here the commands that do replay it ("SREM key m1 m2"); the AOF logs
-    // those instead of the command, then clears this.
+    // those instead of the command, then clears this. An empty entry logs nothing (GETEX
+    // without options changes nothing, so it must not log the key's whole value).
     std::vector<std::vector<std::string>> log_instead;
 
     // Add a key to the expiry index once.

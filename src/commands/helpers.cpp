@@ -191,5 +191,24 @@ std::string scan_reply(const std::vector<std::string>& elements) {
     return protocol::encode_array({protocol::encode_bulk_string("0"), bulk_array(elements)});
 }
 
+/*
+What the AOF logs after EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT or GETEX EX/PX/EXAT/PXAT
+gave `key` the deadline `deadline_ms` (`set`: the key existed), the way Redis propagates
+them: "PEXPIREAT key <ms>", an absolute time, so replaying it later gives the same
+deadline; "DEL key" if the deadline had already passed and the key was deleted; nothing
+if there was no such key. Without this the AOF logged the key's whole value (a big list
+got fully rewritten by one EXPIRE), and a replica should get this short command too.
+*/
+void log_deadline(storage::Database& database, const std::string& key, bool set, std::int64_t deadline_ms) {
+    if (database.loading) return;
+    if (!set) {
+        database.log_instead.push_back({});
+    } else if (database.values.find(key) != database.values.end()) {
+        database.log_instead.push_back({"PEXPIREAT", key, std::to_string(deadline_ms)});
+    } else {
+        database.log_instead.push_back({"DEL", key});
+    }
+}
+
 
 }  // namespace commands

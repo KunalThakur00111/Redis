@@ -87,6 +87,28 @@ int main(int argc, char* argv[]) {
             const auto growth = std::filesystem::file_size(aof_path) - size_before;
             TEST_CHECK(growth < 100 * 4 * 120);
 
+            // Changing the deadline of a big key logs one short command (PEXPIREAT with the
+            // absolute deadline, PERSIST, or DEL if the deadline already passed), not its
+            // whole value: the 2,000-element list is about 40 KB, a 100 KB string too.
+            TEST_CHECK(exchange({"SET", "big", std::string(100000, 'x')}) == "+OK\r\n");
+            TEST_CHECK(exchange({"RPUSH", "doomed", "a"}) == ":1\r\n");
+            const auto size_before_deadlines = std::filesystem::file_size(aof_path);
+            TEST_CHECK(exchange({"EXPIRE", "list", "600"}) == ":1\r\n");
+            TEST_CHECK(exchange({"PEXPIRE", "list", "600000"}) == ":1\r\n");
+            TEST_CHECK(exchange({"PERSIST", "list"}) == ":1\r\n");
+            TEST_CHECK(exchange({"PERSIST", "list"}) == ":0\r\n");
+            TEST_CHECK(exchange({"EXPIREAT", "list", "4102444800"}) == ":1\r\n");
+            TEST_CHECK(exchange({"PEXPIREAT", "list", "4102444800123"}) == ":1\r\n");
+            TEST_CHECK(exchange({"EXPIRE", "missing", "600"}) == ":0\r\n");
+            TEST_CHECK(exchange({"GETEX", "big", "EX", "600"}).size() > 100000);
+            TEST_CHECK(exchange({"GETEX", "big", "PERSIST"}).size() > 100000);
+            TEST_CHECK(exchange({"GETEX", "big"}).size() > 100000);
+            TEST_CHECK(exchange({"GETEX", "big", "PXAT", "4102444800456"}).size() > 100000);
+            TEST_CHECK(exchange({"GETEX", "missing", "EX", "600"}) == "$-1\r\n");
+            TEST_CHECK(exchange({"EXPIRE", "doomed", "-1"}) == ":1\r\n");// deletes it
+            TEST_CHECK(exchange({"PING"}) == "+PONG\r\n");// one more round, so the AOF is written
+            TEST_CHECK(std::filesystem::file_size(aof_path) - size_before_deadlines < 14 * 80);
+
             // Pushed to after its expiry was set, then the server stops before the key
             // expires, so no "DEL short" is logged. The restart is after the deadline:
             // replay keeps the key, then it expires as usual and must not come back.
@@ -148,6 +170,10 @@ int main(int argc, char* argv[]) {
                 return test::exchange_request(server.port(), args);
             };
             TEST_CHECK(exchange({"LLEN", "list"}) == ":2097\r\n");
+            TEST_CHECK(exchange({"PEXPIRETIME", "list"}) == ":4102444800123\r\n");
+            TEST_CHECK(exchange({"STRLEN", "big"}) == ":100000\r\n");
+            TEST_CHECK(exchange({"PEXPIRETIME", "big"}) == ":4102444800456\r\n");
+            TEST_CHECK(exchange({"EXISTS", "doomed"}) == ":0\r\n");
             TEST_CHECK(exchange({"LINDEX", "list", "0"}) == "$6\r\nnew-97\r\n");
             TEST_CHECK(exchange({"LINDEX", "list", "-1"}) == "$12\r\nelement-1998\r\n");
             TEST_CHECK(exchange({"HLEN", "hash"}) == ":499\r\n");
