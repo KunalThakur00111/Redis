@@ -18,6 +18,16 @@ Strings also have `APPEND`, `STRLEN`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `GETSET`
 `HEXISTS`, `HSTRLEN`, `HINCRBY`, `HINCRBYFLOAT`, `HGETDEL`, `HRANDFIELD`, and
 `HSCAN`; sets `SMISMEMBER`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SINTER`, `SUNION`,
 `SDIFF`, `SINTERSTORE`, `SUNIONSTORE`, `SDIFFSTORE`, `SINTERCARD`, and `SSCAN`.
+Bitmaps work on strings, as in Redis: `SETBIT`, `GETBIT`, `BITCOUNT` and `BITPOS`
+(byte or `BIT` ranges), `BITOP` (`AND`, `OR`, `XOR`, `NOT`, `DIFF`, `DIFF1`, `ANDOR`,
+`ONE`), and `BITFIELD` / `BITFIELD_RO` (`GET`, `SET`, `INCRBY`, `OVERFLOW WRAP|SAT|FAIL`).
+HyperLogLog has `PFADD`, `PFCOUNT` and `PFMERGE`, in Redis's own byte format (sparse and
+dense, `src/storage/hyperloglog.h`), so counts are exactly Redis's and a HyperLogLog
+copied from Redis with `GET` / `SET` works here.
+Geo commands keep positions in sorted sets, as in Redis: `GEOADD` (`NX`, `XX`, `CH`),
+`GEOPOS`, `GEODIST`, `GEOHASH`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS`,
+`GEORADIUSBYMEMBER` (with `STORE` / `STOREDIST`), and their `_RO` forms
+(`src/storage/geohash.h`). Results, distances and their order match Redis's.
 Sorted sets have `ZADD` (`NX`, `XX`, `GT`, `LT`, `CH`, `INCR`), `ZINCRBY`, `ZREM`,
 `ZCARD`, `ZSCORE`, `ZMSCORE`, `ZCOUNT`, `ZLEXCOUNT`, `ZRANK`, `ZREVRANK`, `ZRANGE`
 (`BYSCORE`, `BYLEX`, `REV`, `LIMIT`, `WITHSCORES`), `ZRANGESTORE`, `ZREVRANGE`,
@@ -211,7 +221,10 @@ fresh clone does not contain the reference Redis binary.
 3. Read `src/protocol/resp_parser.cpp`: it waits for a whole RESP command and
    records exactly how many bytes were consumed.
 4. Read `src/commands/command_handler.cpp`: command names become ASCII
-   uppercase, while keys and values keep their original bytes.
+   uppercase, while keys and values keep their original bytes. The table there
+   lists every command; each handler is in the file for its type
+   (`keys.cpp`, `strings.cpp`, `lists.cpp`, ..., `geo.cpp`), and what they
+   share is in `helpers.h`.
 5. Read `src/protocol/resp_writer.cpp`: `MGET` forms an array from already
    encoded bulk strings and null bulk strings.
 6. Run `ctest`, then try the `redis-cli` commands above.

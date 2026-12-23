@@ -578,7 +578,7 @@ bool Aof::append_after_command(const std::vector<std::string>& arguments,
     // FLUSHALL and FLUSHDB have no keys to snapshot: they are logged as they are. So are
     // verbatim_aof commands (LSET, SINTERSTORE, ...): replaying them gives the same result.
     bool logged_as_is = false;
-    if(changed && !log_instead.empty()){
+    if(!log_instead.empty()){// even after an error reply: see PFADD on a corrupted value
         for(const auto& instead : log_instead) append_command_vector(record, instead);
         logged_as_is = true;
     } else if(changed && !arguments.empty()){

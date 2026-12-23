@@ -45,7 +45,7 @@ int main(int argc, char* argv[]) {
         for(const commands::Command& command : commands::all_commands()){
             const std::string name(command.name);
             TEST_CHECK(!name.empty() && names.insert(name).second);// unique
-            for(char ch : name) TEST_CHECK(std::isupper(static_cast<unsigned char>(ch)));
+            for(char ch : name) TEST_CHECK(std::isupper(static_cast<unsigned char>(ch)) || ch == '_');// BITFIELD_RO
             TEST_CHECK(command.arity != 0 && command.handler != nullptr);
             TEST_CHECK(commands::find_command(name) == &command);
             if(command.first_key > 0) TEST_CHECK(command.key_step > 0);
@@ -153,6 +153,22 @@ int main(int argc, char* argv[]) {
                              {"SUNIONSTORE", "k:sunion", "k:su1", "k:su2"}, {"SMEMBERS", "k:sunion"}, "*1\r\n$1\r\na\r\n"}},
             {"SDIFFSTORE", {{{"SADD", "k:sd1", "a", "b"}, {"SADD", "k:sd2", "b"}},
                             {"SDIFFSTORE", "k:sdiff", "k:sd1", "k:sd2"}, {"SMEMBERS", "k:sdiff"}, "*1\r\n$1\r\na\r\n"}},
+            // bitmaps
+            {"SETBIT", {{}, {"SETBIT", "k:setbit", "1", "1"}, {"GET", "k:setbit"}, "$1\r\n@\r\n"}},
+            {"BITOP", {{{"SET", "k:bitop1", "ab"}, {"SET", "k:bitop2", "c"}}, {"BITOP", "OR", "k:bitop", "k:bitop1", "k:bitop2"},
+                       {"GET", "k:bitop"}, "$2\r\ncb\r\n"}},
+            {"BITFIELD", {{{"SET", "k:bitfield", "a"}}, {"BITFIELD", "k:bitfield", "INCRBY", "u8", "0", "1", "SET", "i8", "#1", "-1"},
+                          {"GET", "k:bitfield"}, "$2\r\nb\xff\r\n"}},
+            // HyperLogLog
+            {"PFADD", {{}, {"PFADD", "k:pfadd", "a", "b", "c"}, {"PFCOUNT", "k:pfadd"}, ":3\r\n"}},
+            {"PFMERGE", {{{"PFADD", "k:pf1", "a", "b"}, {"PFADD", "k:pf2", "b", "c", "d"}}, {"PFMERGE", "k:pfmerge", "k:pf1", "k:pf2"},
+                         {"PFCOUNT", "k:pfmerge"}, ":4\r\n"}},
+            // geo
+            {"GEOADD", {{}, {"GEOADD", "k:geo", "13.361389", "38.115556", "Palermo"}, {"GEOHASH", "k:geo", "Palermo"},
+                        "*1\r\n$11\r\nsqc8b49rny0\r\n"}},
+            {"GEOSEARCHSTORE", {{{"GEOADD", "k:geosrc", "13.361389", "38.115556", "Palermo", "15.087269", "37.502669", "Catania"}},
+                                {"GEOSEARCHSTORE", "k:geodst", "k:geosrc", "FROMLONLAT", "15", "37", "BYRADIUS", "100", "km"},
+                                {"ZRANGE", "k:geodst", "0", "-1"}, "*1\r\n$7\r\nCatania\r\n"}},
             // sorted sets
             {"ZADD", {{}, {"ZADD", "k:zadd", "1.5", "a", "-inf", "b"}, {"ZRANGE", "k:zadd", "0", "-1", "WITHSCORES"},
                       "*4\r\n$1\r\nb\r\n$4\r\n-inf\r\n$1\r\na\r\n$3\r\n1.5\r\n"}},

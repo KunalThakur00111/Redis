@@ -17,6 +17,16 @@ add_executable(redis-server
     src/protocol/resp_parser.cpp
     src/protocol/resp_writer.cpp
     src/commands/command_handler.cpp
+    src/commands/helpers.cpp
+    src/commands/keys.cpp
+    src/commands/strings.cpp
+    src/commands/lists.cpp
+    src/commands/hashes.cpp
+    src/commands/sets.cpp
+    src/commands/sorted_sets.cpp
+    src/commands/bitmaps.cpp
+    src/commands/hyperloglog.cpp
+    src/commands/geo.cpp
     src/commands/glob_match.cpp
 )
 target_compile_options(redis-server PRIVATE -Wall -Wextra -Wpedantic)
@@ -50,6 +60,16 @@ if(BUILD_TESTING)
         src/protocol/resp_parser.cpp
         src/protocol/resp_writer.cpp
         src/commands/command_handler.cpp
+        src/commands/helpers.cpp
+        src/commands/keys.cpp
+        src/commands/strings.cpp
+        src/commands/lists.cpp
+        src/commands/hashes.cpp
+        src/commands/sets.cpp
+        src/commands/sorted_sets.cpp
+        src/commands/bitmaps.cpp
+        src/commands/hyperloglog.cpp
+        src/commands/geo.cpp
         src/commands/glob_match.cpp
     )
     target_compile_options(aof-sync-test PRIVATE -Wall -Wextra -Wpedantic)
@@ -60,6 +80,16 @@ if(BUILD_TESTING)
     add_executable(command-table-test# every write command must survive a restart
         tests/command_table_test.cpp
         src/commands/command_handler.cpp
+        src/commands/helpers.cpp
+        src/commands/keys.cpp
+        src/commands/strings.cpp
+        src/commands/lists.cpp
+        src/commands/hashes.cpp
+        src/commands/sets.cpp
+        src/commands/sorted_sets.cpp
+        src/commands/bitmaps.cpp
+        src/commands/hyperloglog.cpp
+        src/commands/geo.cpp
         src/commands/glob_match.cpp
         src/protocol/resp_writer.cpp
     )

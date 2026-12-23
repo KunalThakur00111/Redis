@@ -143,6 +143,78 @@ def future_seconds():
     return str(int(time.time()) + random.randint(1000, 100000))
 
 
+def bit_offset(field=False):
+    """A bit offset: mostly small, sometimes far (the string grows), sometimes invalid."""
+    roll = random.random()
+    if roll < 0.75:
+        return str(random.randint(0, 40))
+    if roll < 0.85:
+        return str(random.randint(0, 3000))
+    if field and roll < 0.92:
+        return "#%d" % random.randint(0, 6)
+    return random.choice(["-1", "x", "", "+1", "01", "4294967296", "9223372036854775807", "#", "#-1", "1.5"])
+
+
+def bit_range():
+    """BITCOUNT / BITPOS start, end and unit, in any combination Redis parses."""
+    ends = lambda: str(random.randint(-20, 20)) if random.random() < 0.85 else random.choice(
+        ["-9223372036854775808", "9223372036854775807", "x", "100000"])
+    return random.choice([[], [ends()], [ends(), ends()], [ends(), ends(), random.choice(["BIT", "byte", "BYTE", "bit", "x"])]])
+
+
+def bitfield_type():
+    return random.choice(["u1", "u2", "u4", "u7", "u8", "i1", "i3", "i8", "i16", "u16", "i32", "u63", "i64", "u64",
+                          "i0", "i65", "x8", "u", "", "i08", "u8\x00x"])
+
+
+def bitfield_operation():
+    kind = random.choice(["GET", "SET", "INCRBY", "OVERFLOW", "get", "incrby"])
+    if kind.upper() == "OVERFLOW":
+        return [kind, random.choice(["WRAP", "SAT", "FAIL", "fail", "sat", "x"])]
+    operation = [kind, bitfield_type(), bit_offset(field=True)]
+    if kind.upper() != "GET":
+        operation.append(random.choice(["0", "1", "-1", "127", "128", "255", "256", "-128", "-129", "100000",
+                                        "9223372036854775807", "-9223372036854775808", "x", str(random.randint(-300, 300))]))
+    return operation
+
+
+GEO_KEYS = ["geo0", "geo1", "geo2"]
+
+
+def geo_key():
+    return random.choice(GEO_KEYS) if random.random() < 0.8 else key()
+
+
+def coordinate(limit):
+    """A longitude (limit 180) or latitude (limit 85.05112878): often on a coarse grid, so
+    many members share a position or a distance (ties must sort as in Redis)."""
+    roll = random.random()
+    if roll < 0.5:
+        return str(random.randint(-4, 4) * random.choice([0.5, 1, 10]))
+    if roll < 0.9:
+        return "%.6f" % random.uniform(-limit, limit)
+    return random.choice([str(limit), str(-limit), "180.0001", "85.06", "-85.05112878", "inf", "x", "", "1e400", "0x10"])
+
+
+def geo_shape():
+    distance = lambda: random.choice(["0", "1", "100", "500", "1000", "5000", "20000", "-1", "x", "1.5"])
+    unit = lambda: random.choice(["m", "km", "KM", "ft", "mi", "yd"])
+    origin = random.choice([["FROMMEMBER", item()], ["FROMLONLAT", coordinate(180), coordinate(85.05112878)],
+                            ["FROMLONLAT", "0", "0"]])
+    shape = random.choice([["BYRADIUS", distance(), unit()], ["BYBOX", distance(), distance(), unit()]])
+    return origin + shape
+
+
+def geo_options(store):
+    options = [random.choice(["WITHDIST", "WITHHASH", "WITHCOORD", "withdist", "ASC", "DESC", "ANY"]) for _ in range(random.randint(0, 3))]
+    if random.random() < 0.5:
+        options += ["COUNT", random.choice(["1", "2", "3", "10", "0", "-1", "x"])]
+    if store and random.random() < 0.3:
+        options += [random.choice(["STORE", "STOREDIST"]), geo_key()]
+    random.shuffle(options)
+    return options
+
+
 # Command generators. Each returns a list of arguments.
 GENERATORS = {
     "SET": lambda: ["SET", key(), item()] + random.choice(
@@ -280,8 +352,34 @@ GENERATORS = {
                                           ["LIMIT", random.choice(["0", "1", "-1"])], ["FOO"]],
                                          random.choice([0, 0, 1, 1, 2])), []))(
         random.choice(["ZUNION", "ZINTER", "ZDIFF", "ZINTERCARD", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE"]), some(key, 1, 3)),
+    "SETBIT": lambda: ["SETBIT", key(), bit_offset(), random.choice(["0", "1", "1", "2", "-1", "x", "01"])],
+    "GETBIT": lambda: ["GETBIT", key(), bit_offset()],
+    "BITCOUNT": lambda: ["BITCOUNT", key()] + bit_range(),
+    "BITPOS": lambda: ["BITPOS", key(), random.choice(["0", "1", "1", "0", "2", "x"])] + bit_range()
+                      + random.choice([[], [], [], ["x"]]),
+    "BITOP": lambda: ["BITOP", random.choice(["AND", "or", "XOR", "NOT", "DIFF", "DIFF1", "ANDOR", "ONE", "NAND"]), key()]
+                     + some(key, 1, 3),
+    "BITFIELD": lambda: [random.choice(["BITFIELD", "BITFIELD", "BITFIELD_RO"]), key()]
+                        + sum((bitfield_operation() for _ in range(random.randint(0, 4))), []),
+    "PFADD": lambda: ["PFADD", key()] + some(lambda: item() if random.random() < 0.5 else "p%d" % random.randint(0, 5000), 0, 6)
+                     + ["p%d" % random.randint(0, 5000) for _ in range(random.choice([0, 0, 0, 300, 3000]))],
+    "PFCOUNT": lambda: ["PFCOUNT"] + some(key, 1, 3),
+    "PFMERGE": lambda: ["PFMERGE", key()] + some(key, 0, 3),
+    "GEOADD": lambda: ["GEOADD", geo_key()] + random.choice([[], [], ["NX"], ["XX"], ["CH"], ["NX", "XX"], ["GT"]])
+                      + sum(([coordinate(180), coordinate(85.05112878), item()] for _ in range(random.randint(1, 6))), []),
+    "GEOPOS": lambda: [random.choice(["GEOPOS", "GEOHASH"]), geo_key()] + some(item, 0, 3),
+    "GEODIST": lambda: ["GEODIST", geo_key(), item(), item()] + random.choice([[], ["km"], ["MI"], ["ft"], ["x"], ["m", "m"]]),
+    "GEOSEARCH": lambda: ["GEOSEARCH", geo_key()] + geo_shape() + geo_options(False),
+    "GEOSEARCHSTORE": lambda: ["GEOSEARCHSTORE", geo_key(), geo_key()] + geo_shape() + geo_options(False)
+                              + random.choice([[], ["STOREDIST"]]),
+    "GEORADIUS": lambda: [random.choice(["GEORADIUS", "GEORADIUS_RO"]), geo_key(), coordinate(180), coordinate(85.05112878),
+                          random.choice(["1", "500", "5000", "-1", "x"]), random.choice(["km", "m", "mi"])] + geo_options(True),
+    "GEORADIUSBYMEMBER": lambda: [random.choice(["GEORADIUSBYMEMBER", "GEORADIUSBYMEMBER_RO"]), geo_key(), item(),
+                                  random.choice(["1", "500", "5000", "-1", "x"]), random.choice(["km", "m", "mi"])] + geo_options(True),
 }
 WEIGHTS = {name: 1 for name in GENERATORS}
+for name in ("SETBIT", "BITFIELD", "PFADD", "GEOADD"):
+    WEIGHTS[name] = 2
 WEIGHTS["FLUSH"] = 0.02
 
 
