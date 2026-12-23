@@ -71,8 +71,10 @@ The server uses Linux POSIX sockets and level-triggered `epoll` loops.
 Accepted client sockets use `TCP_NODELAY` to avoid delayed small replies when
 large pipelined requests arrive in pieces.
 The parser, writer, commands, and database do not use socket types.
-By default, the server uses four I/O threads: the main thread accepts connections
-and three workers each own an epoll loop and their assigned client sockets.
+By default, the server picks its I/O threads from the CPUs it may run on: one
+for 1 CPU, three for 2-4 CPUs, and four for more. With N > 1, the main thread
+accepts connections and N - 1 workers each own an epoll loop and their assigned
+client sockets.
 Workers parse requests, execute commands, and send replies. One shared mutex
 protects the database and AOF append, so commands execute one at a time and
 each worker preserves reply order for its clients. The main thread runs active

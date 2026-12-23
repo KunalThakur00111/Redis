@@ -1,5 +1,7 @@
 #include "net/server.h"
 
+#include <sched.h>
+
 #include <charconv>
 #include <cstdint>
 #include <iostream>
@@ -8,6 +10,29 @@
 #include <system_error>
 #include <string>
 #include <vector>
+
+/*
+The default number of I/O threads, from the CPUs this process may run on
+(sched_getaffinity, so "taskset -c 0,1" counts as 2):
+  1 CPU:    1 (one loop, no lock). Two workers on one CPU keep pausing each other,
+            and those waits became the slowest 1% of requests (measured: p99 3.1 ms
+            with 3 threads, 0.36 ms with 1).
+  2-4 CPUs: 3 (the accepting thread and 2 workers). On 2 CPUs this measured 43-53% more
+            requests per second than 1 thread. With 1,000+ clients its p99 was about the
+            same or lower; with 50 clients it was 20% higher (0.47 ms instead of 0.39).
+            --io-threads 1 is the choice for the lowest tail with few clients.
+  5+ CPUs:  4 (3 workers).
+Never 2: that is one worker plus a thread that only accepts, and it measured the same as
+1 thread or slower in every test. --io-threads N still chooses any number from 1 to 16.
+*/
+int default_io_threads() {
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    if(sched_getaffinity(0, sizeof(cpus), &cpus) != 0) return 1;
+    const int count = CPU_COUNT(&cpus);
+    if(count <= 1) return 1;
+    return count <= 4 ? 3 : 4;
+}
 
 int main(int argc, char* argv[]) {
     std::uint16_t port = 6379;
@@ -18,7 +43,7 @@ int main(int argc, char* argv[]) {
     bool io_threads_seen = false;
     bool save_seen = false;
     bool sync_every_second = true;
-    int io_threads = 4;
+    int io_threads = default_io_threads();
     std::vector<net::SnapshotRule> snapshot_rules{{3600, 1}, {300, 100}, {60, 10000}};
 
     // Accept --port and --aof in either order, once each.
@@ -85,7 +110,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if(argc == 1) return net::run_server(port, aof_path);
+    if(argc == 1) return net::run_server(port, aof_path, sync_every_second, io_threads);
     std::cerr << "Usage: " << argv[0]
               << " [--port 1-65535] [--aof path] [--aof-fsync always|everysec]"
               << " [--io-threads 1-16] [--save seconds:changes]...\n";

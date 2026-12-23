@@ -94,7 +94,7 @@ if(BUILD_TESTING)
         src/protocol/resp_writer.cpp
     )
     target_compile_options(command-table-test PRIVATE -Wall -Wextra -Wpedantic)
-    add_test(NAME command-table COMMAND command-table-test $<TARGET_FILE:redis-server>)
+    add_test(NAME command-table COMMAND command-table-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME command-table-single-thread
         COMMAND command-table-test $<TARGET_FILE:redis-server> --io-threads 1)
 
@@ -125,23 +125,23 @@ if(BUILD_TESTING)
     endforeach()
 
     add_test(NAME socket-commands
-        COMMAND socket-commands-test $<TARGET_FILE:redis-server>)
+        COMMAND socket-commands-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME socket-commands-single-thread
         COMMAND socket-commands-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME aof-restart
-        COMMAND aof-restart-test $<TARGET_FILE:redis-server>)
+        COMMAND aof-restart-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME aof-restart-everysec
-        COMMAND aof-restart-test $<TARGET_FILE:redis-server> --aof-fsync everysec)
+        COMMAND aof-restart-test $<TARGET_FILE:redis-server> --aof-fsync everysec --io-threads 4)
     add_test(NAME aof-restart-always
-        COMMAND aof-restart-test $<TARGET_FILE:redis-server> --aof-fsync always)
+        COMMAND aof-restart-test $<TARGET_FILE:redis-server> --aof-fsync always --io-threads 4)
     add_test(NAME aof-sigint
-        COMMAND aof-sigint-test $<TARGET_FILE:redis-server>)
+        COMMAND aof-sigint-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME runtime-snapshot
-        COMMAND runtime-snapshot-test $<TARGET_FILE:redis-server>)
+        COMMAND runtime-snapshot-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME runtime-snapshot-single-thread
         COMMAND runtime-snapshot-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME runtime-snapshot-always
-        COMMAND runtime-snapshot-test $<TARGET_FILE:redis-server> --aof-fsync always)
+        COMMAND runtime-snapshot-test $<TARGET_FILE:redis-server> --aof-fsync always --io-threads 4)
     add_test(NAME aof-restart-single-thread
         COMMAND aof-restart-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME aof-sigint-single-thread
@@ -149,29 +149,29 @@ if(BUILD_TESTING)
     add_test(NAME io-threads
         COMMAND io-threads-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME aof-rewrite
-        COMMAND aof-rewrite-test $<TARGET_FILE:redis-server>)
+        COMMAND aof-rewrite-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME aof-rewrite-single-thread
         COMMAND aof-rewrite-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME aof-rewrite-always
-        COMMAND aof-rewrite-test $<TARGET_FILE:redis-server> --aof-fsync always)
+        COMMAND aof-rewrite-test $<TARGET_FILE:redis-server> --aof-fsync always --io-threads 4)
     add_test(NAME aof-short-record
-        COMMAND aof-short-record-test $<TARGET_FILE:redis-server>)
+        COMMAND aof-short-record-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME aof-short-record-single-thread
         COMMAND aof-short-record-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME big-reply
-        COMMAND big-reply-test $<TARGET_FILE:redis-server>)
+        COMMAND big-reply-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME big-reply-single-thread
         COMMAND big-reply-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME expiry-sweep
-        COMMAND expiry-sweep-test $<TARGET_FILE:redis-server>)
+        COMMAND expiry-sweep-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME expiry-sweep-single-thread
         COMMAND expiry-sweep-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME big-values
-        COMMAND big-values-test $<TARGET_FILE:redis-server>)
+        COMMAND big-values-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME big-values-single-thread
         COMMAND big-values-test $<TARGET_FILE:redis-server> --io-threads 1)
     add_test(NAME generic-keys
-        COMMAND generic-keys-test $<TARGET_FILE:redis-server>)
+        COMMAND generic-keys-test $<TARGET_FILE:redis-server> --io-threads 4)
     add_test(NAME generic-keys-single-thread
         COMMAND generic-keys-test $<TARGET_FILE:redis-server> --io-threads 1)
     # Random commands compared with a real Redis, then crash + restart checks. Only when

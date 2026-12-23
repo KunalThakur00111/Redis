@@ -77,7 +77,14 @@ struct Client {
     bool input_paused = false;// output reached max_pending_output: run no more requests and read
     //                           nothing until it drains below that (the event handler resumes it)
     protocol::ParseProgress parse_progress{};// how far the incomplete request in `input` is parsed
+    // Last, so the positional Client{socket, {}, {}, false, false, EPOLLIN} below is unchanged.
+    std::size_t output_sent = 0;// bytes at the front of output already sent (see send_pending())
 };
+
+// Queued output not sent yet: output minus the part send_pending() already sent.
+std::size_t pending_output(const Client& client) {
+    return client.output.size() - client.output_sent;
+}
 
 // Put a socket in nonblocking mode so accept/recv/send never wait for data.
 bool make_nonblocking(int socket) {
@@ -109,7 +116,7 @@ bool process_input(Client& client, storage::Database& database,
     // with 64 KiB reads the buffer can hold thousands of small pipelined requests.
     std::size_t consumed = 0;
     while (true) {
-        if (client.output.size() >= max_pending_output) {// see max_pending_output
+        if (pending_output(client) >= max_pending_output) {// see max_pending_output
             client.input_paused = true;
             client.input.erase(0, consumed);
             return true;
@@ -136,24 +143,46 @@ bool process_input(Client& client, storage::Database& database,
             return false;
         }
 
-        client.output += reply;
+        if (client.output.empty()) client.output = std::move(reply);// no copy (see send_pending())
+        else client.output += reply;
         consumed += request.consumed;
     }
 }
 
-// Send one chunk of queued output, retaining any bytes not yet sent.
-bool send_pending(Client& client) {
-    if (client.output.empty()) {
-        return true;
-    }
+// At most this much output is sent to one client per event (Redis: NET_MAX_WRITES_PER_EVENT),
+// so a client reading a huge reply quickly cannot keep the other clients waiting.
+constexpr std::size_t max_send_per_event = 1024 * 1024;
 
-    ssize_t sent = send(client.socket, client.output.data(),
-                        client.output.size(), MSG_NOSIGNAL);
-    if (sent > 0) {
-        client.output.erase(0, static_cast<std::size_t>(sent));
-        return true;
+/*
+Send queued output until it is all sent, the kernel's socket buffer is full, or
+max_send_per_event bytes went out. Sent bytes are not erased after every send(): that
+moved the whole rest of a big reply to the front each time (a 1 MB reply sent in 200 KB
+pieces copied 2 MB for nothing). output_sent marks them instead; the buffer is emptied
+once everything is sent, or compacted once the sent part is at least half of it, so a
+client whose output never fully drains still does not grow it without limit.
+*/
+bool send_pending(Client& client) {
+    std::size_t sent_now = 0;
+    ssize_t sent = 1;
+    while (client.output_sent < client.output.size() && sent_now < max_send_per_event) {
+        sent = send(client.socket, client.output.data() + client.output_sent,
+                    client.output.size() - client.output_sent, MSG_NOSIGNAL);
+        if (sent > 0) {
+            client.output_sent += static_cast<std::size_t>(sent);
+            sent_now += static_cast<std::size_t>(sent);
+            continue;
+        }
+        if (sent < 0 && errno == EINTR) continue;
+        break;
     }
-    if (sent < 0 && (would_block() || errno == EINTR)) {
+    if (client.output_sent == client.output.size()) {
+        client.output.clear();
+        client.output_sent = 0;
+    } else if (client.output_sent * 2 >= client.output.size()) {
+        client.output.erase(0, client.output_sent);
+        client.output_sent = 0;
+    }
+    if (sent > 0 || (sent < 0 && would_block())) {
         return true;
     }
     if (sent == 0) {
@@ -226,7 +255,12 @@ void close_clients(const std::unordered_map<int, Client>& clients) {
     }
 }
 
-constexpr std::size_t max_pending_connections = 256;// at most 256 newly assigned sockets waiting in one worker's connection inbox
+// At most this many accept() calls per event-loop round (Redis: MAX_ACCEPTS_PER_CALL).
+// With only 16, thousands of clients connecting at once can overflow the kernel's queue
+// of waiting connections; a client whose connection is dropped there retries after 1-3 s.
+constexpr int max_accepts_per_round = 1000;
+constexpr std::size_t max_pending_connections = 1024;// at most 1024 newly assigned sockets waiting in one worker's connection inbox
+//                                                       (more than one round's accepts, so none is refused)
 constexpr std::size_t max_batch_reply = 64 * 1024;// a batch's replies move to client.output once this big,
 //                                                  so up to 64 MiB of replies are never held twice in memory
 constexpr std::size_t max_commands_per_batch = 64;// process up to 64 commands before removing consumed input.
@@ -451,7 +485,7 @@ class IoWorker {
 
             // stop at max_pending_output: the client is then paused (see input_paused below)
             while(commands_this_batch < max_commands_per_batch && reply.size() < max_batch_reply &&
-                  client.output.size() + reply.size() < max_pending_output){
+                  pending_output(client) + reply.size() < max_pending_output){
                 auto parsed = protocol::parse_request(client.input, consumed, client.parse_progress);
                 if(parsed.status == protocol::ParseStatus::incomplete) break;
 
@@ -484,16 +518,18 @@ class IoWorker {
                     }
                 }
 
-                reply += command_reply;
+                if(reply.empty()) reply = std::move(command_reply);// a big reply is not copied again
+                else reply += command_reply;
                 consumed += parsed.consumed;
                 commands_this_batch++;
             }
 
             if(consumed == 0) break;
-            client.output += reply;
+            if(client.output.empty()) client.output = std::move(reply);// no copy (see send_pending())
+            else client.output += reply;
             client.input.erase(0, consumed);
         }
-        client.input_paused = client.output.size() >= max_pending_output;// see max_pending_output
+        client.input_paused = pending_output(client) >= max_pending_output;// see max_pending_output
         return true;
     }
 
@@ -506,7 +542,7 @@ class IoWorker {
 
         // Paused earlier (see max_pending_output) and its output has drained since: run
         // the requests that are already buffered, then read again as usual.
-        if(!remove && client.input_paused && client.output.size() < max_pending_output){
+        if(!remove && client.input_paused && pending_output(client) < max_pending_output){
             client.input_paused = false;
             if(!process_input(client)) remove = true;
         }
@@ -535,6 +571,9 @@ class IoWorker {
                     }
 
                     if(client.closed_after_reply || client.input_paused) break;
+                    // Fewer bytes than asked for: the socket is empty now, so another recv()
+                    // would only return EAGAIN. Level triggering reports it again if more arrives.
+                    if(count < sizeof(buffer)) break;
                 } 
                 else if(received == 0){
                     client.read_closed = true;
@@ -800,7 +839,7 @@ int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
 
             if(socket != listener) continue;
             int accepted = 0;
-            while(accepted < 16){
+            while(accepted < max_accepts_per_round){
                 int connection = accept(listener, nullptr, nullptr);
                 if(connection < 0){
                     if(!would_block() && errno != EINTR)
@@ -1045,9 +1084,10 @@ int run_server(std::uint16_t port, const std::string& aof_path,
             int socket = ready_event.data.fd;
 
             if (socket == listener) {
-                // Level triggering reports the listener again if 16 accepts leave work.
+                // Level triggering reports the listener again if max_accepts_per_round
+                // accepts leave work.
                 int accepted = 0;
-                while (accepted < 16) {
+                while (accepted < max_accepts_per_round) {
                     int connection = accept(listener, nullptr, nullptr);
                     if (connection < 0) {
                         if (!would_block() && errno != EINTR) {
@@ -1087,7 +1127,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
 
             // Same as in IoWorker::handle_client_event(): resume a paused client once
             // its output has drained.
-            if (!remove && client.input_paused && client.output.size() < max_pending_output) {
+            if (!remove && client.input_paused && pending_output(client) < max_pending_output) {
                 client.input_paused = false;
                 if (!process_input(client, database, aof, aof_failed)) remove = true;
             }
@@ -1112,6 +1152,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
                             break;
                         }
                         if(client.closed_after_reply || client.input_paused) break;
+                        if (count < sizeof(buffer)) break;// the socket is empty (see IoWorker::handle_client_event())
                     } 
                     else if (received == 0) {
                         client.read_closed = true;
