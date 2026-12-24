@@ -615,8 +615,8 @@ std::string zset_operation(const std::string& name, const std::vector<std::strin
     for (auto& source : sources) {// every key is checked before the options, as in Redis
         auto found = database.find_live(arguments[j++]);
         if (found == database.values.end()) continue;
-        source.zset = std::get_if<SortedSet>(&found->second.value);
-        source.set = std::get_if<storage::Set>(&found->second.value);
+        source.zset = storage::value_if<SortedSet>(found->second.value);
+        source.set = storage::value_if<storage::Set>(found->second.value);
         if (!source.zset && !source.set) return wrong_type_error;
     }
 

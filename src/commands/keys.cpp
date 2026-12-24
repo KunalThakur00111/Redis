@@ -200,7 +200,7 @@ std::string expiretime_command([[maybe_unused]] const std::string& name,
 // The name TYPE replies with. One case per value type, so a new type does not compile
 // until it has a name here (see overloaded.h).
 std::string_view type_name(const storage::Entry& entry) {
-    return std::visit(storage::overloaded{
+    return storage::visit_value(storage::overloaded{
         [](const std::string&) { return std::string_view("string"); },
         [](const std::deque<std::string>&) { return std::string_view("list"); },
         [](const storage::Hash&) { return std::string_view("hash"); },

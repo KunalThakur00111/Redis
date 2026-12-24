@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "grisu.h"
+#include "key_table.h"
 
 namespace storage {
 
@@ -115,7 +116,8 @@ public:
     const Node* first() const { return header_->levels()[0].forward; }
     const Node* last() const { return tail_; }
     // member -> node, for O(1) lookups and for picking random members
-    const std::unordered_map<std::string_view, Node*>& index() const { return index_; }
+    using Index = KeyTable<Node*, std::string_view>;// grows step by step, see key_table.h
+    const Index& index() const { return index_; }
 
     const Node* find(std::string_view member) const {
         auto found = index_.find(member);
@@ -300,7 +302,7 @@ private:
     Node* tail_ = nullptr;
     std::size_t length_ = 0;
     int level_ = 1;// the highest lane in use
-    std::unordered_map<std::string_view, Node*> index_;
+    Index index_;
 
     // -0 == 0 for every comparison, so this only changes how the score prints.
     static double normalize(double score) { return score == 0 ? 0.0 : score; }

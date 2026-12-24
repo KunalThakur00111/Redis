@@ -114,7 +114,12 @@ bool parse_bit_unit(const std::string& text, bool& in_bits) {
 }
 
 // Set bits in `count` bytes, 8 bytes at a time (as Redis's redisPopcount() does too).
-std::int64_t popcount(const unsigned char* bytes, std::int64_t count) {
+// always_inline: the body is built into each caller below, once plain and once with the
+// CPU's POPCNT instruction. The build targets plain x86-64, where std::popcount is a slow
+// sequence of shifts and masks (BITCOUNT was 20% slower than Redis on a 12.5 KB value),
+// so popcount() uses the POPCNT copy when the CPU has it. (Not target_clones: its chooser
+// runs inside the dynamic loader, before a sanitizer build is ready, and crashed TSan.)
+[[gnu::always_inline]] inline std::int64_t count_set_bits(const unsigned char* bytes, std::int64_t count) {
     std::int64_t total = 0;
     std::int64_t i = 0;
     for (; i + 8 <= count; i += 8) {
@@ -124,6 +129,20 @@ std::int64_t popcount(const unsigned char* bytes, std::int64_t count) {
     }
     for (; i < count; i++) total += std::popcount(bytes[i]);
     return total;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+[[gnu::target("popcnt")]] std::int64_t count_set_bits_popcnt(const unsigned char* bytes, std::int64_t count) {
+    return count_set_bits(bytes, count);
+}
+#endif
+
+std::int64_t popcount(const unsigned char* bytes, std::int64_t count) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    static const bool has_popcnt = __builtin_cpu_supports("popcnt");
+    if (has_popcnt) return count_set_bits_popcnt(bytes, count);
+#endif
+    return count_set_bits(bytes, count);
 }
 
 // BITCOUNT key [start end [BIT|BYTE]]

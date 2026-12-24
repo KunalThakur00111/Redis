@@ -53,17 +53,17 @@ int main() {
               "snapshot did not replace the database or keep expired keys");
         check(std::get<std::string>(restored.values.at(binary_key).value) == binary_value,
               "binary string did not round-trip");
-        check(std::get<std::deque<std::string>>(restored.values.at("list").value) ==
-                  std::get<std::deque<std::string>>(original.values.at("list").value),
+        check(*storage::value_if<std::deque<std::string>>(restored.values.at("list").value) ==
+                  *storage::value_if<std::deque<std::string>>(original.values.at("list").value),
               "list did not round-trip");
         check(restored.values.at("list").expires_at_ms == deadline &&
               restored.expiry_positions.count("list") == 1,
               "expiry deadline or index did not round-trip");
-        check(std::get<storage::Hash>(restored.values.at("hash").value) ==
-                  std::get<storage::Hash>(original.values.at("hash").value),
+        check(*storage::value_if<storage::Hash>(restored.values.at("hash").value) ==
+                  *storage::value_if<storage::Hash>(original.values.at("hash").value),
               "hash did not round-trip");
-        check(std::get<storage::Set>(restored.values.at("set").value) ==
-                  std::get<storage::Set>(original.values.at("set").value),
+        check(*storage::value_if<storage::Set>(restored.values.at("set").value) ==
+                  *storage::value_if<storage::Set>(original.values.at("set").value),
               "set did not round-trip");
 
         std::string damaged = encoded;

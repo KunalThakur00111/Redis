@@ -96,5 +96,38 @@ int main() {
     assert(protocol::parse_request("*2x").error == "Invalid array count");
     assert(protocol::parse_request("*1\r\n$4x").error == "invalid bulk length");
 
+    // A big argument arriving in pieces is collected in progress.big_argument, and the
+    // caller (the server) appends the rest there instead of to its input.
+    {
+        const std::string value(100000, 'v');
+        std::string input = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100000\r\n" + value.substr(0, 1000);
+        protocol::ParseProgress progress;
+        auto first = protocol::parse_request(input, 0, progress);
+        assert(first.status == protocol::ParseStatus::incomplete);
+        assert(progress.big_length == 100000 && progress.big_argument == value.substr(0, 1000));
+        assert(progress.next == input.size());
+        progress.big_argument += value.substr(1000) + "\r\n";
+        auto done = protocol::parse_request(input, 0, progress);
+        assert(done.status == protocol::ParseStatus::complete && done.consumed == input.size());
+        assert(done.arguments.size() == 3 && done.arguments[2] == value);
+        assert(progress.big_length == 0 && progress.arguments.empty());
+    }
+
+    // Inline commands, split like Redis's sdssplitargs().
+    {
+        auto ping = protocol::parse_request("PING\r\n");
+        assert(ping.status == protocol::ParseStatus::complete && ping.consumed == 6);
+        assert(ping.arguments == std::vector<std::string>{"PING"});
+        auto quoted = protocol::parse_request("SET  \"a b\\x41\\n\" 'it\\'s'\n");
+        assert(quoted.status == protocol::ParseStatus::complete);
+        assert((quoted.arguments == std::vector<std::string>{"SET", "a bA\n", "it's"}));
+        auto empty = protocol::parse_request("\r\n*1\r\n$4\r\nPING\r\n");
+        assert(empty.status == protocol::ParseStatus::complete && empty.arguments.empty() && empty.consumed == 2);
+        assert(protocol::parse_request("PING").status == protocol::ParseStatus::incomplete);
+        assert(protocol::parse_request("ECHO \"x\r\n").error == "unbalanced quotes in request");
+        assert(protocol::parse_request("ECHO \"x\"y\r\n").error == "unbalanced quotes in request");
+        assert(protocol::parse_request(std::string(64 * 1024 + 1, 'a')).error == "too big inline request");
+    }
+
     std::cout << "Parser tests passed\n";
 }

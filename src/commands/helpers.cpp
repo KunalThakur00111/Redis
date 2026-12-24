@@ -107,7 +107,7 @@ std::string format_long_double(long double value) {
 void delete_if_empty(storage::Database& database, const std::string& key) {
     auto found = database.values.find(key);
     if (found == database.values.end()) return;
-    const bool empty = std::visit(storage::overloaded{
+    const bool empty = storage::visit_value(storage::overloaded{
         [](const std::string&) { return false; },
         [](const List& list) { return list.empty(); },
         [](const storage::Hash& hash) { return hash.empty(); },

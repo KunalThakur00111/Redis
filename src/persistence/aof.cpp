@@ -17,6 +17,7 @@
 #include <limits>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <sys/stat.h>// fstat(), the file size when replaying
 #include <sys/types.h>
 #include <unistd.h>
@@ -77,7 +78,7 @@ std::string snapshot_keys(const std::vector<std::string>& keys, storage::Databas
 
         const auto& entry = found->second;
         // One case per value type; a type without a case does not compile (see overloaded.h).
-        std::visit(storage::overloaded{
+        storage::visit_value(storage::overloaded{
             [&](const std::string& value){
                 append_command(output, {"SET", key, value});
             },
@@ -199,7 +200,8 @@ bool replay_record(const std::string& record, storage::Database& database,
         // record for every command, which is O(n^2) for a record with many commands. The
         // rewritten AOF puts many commands in one record, so that copy would make restarts slow.
         auto parsed = protocol::parse_request(record, offset);
-        if(parsed.status != protocol::ParseStatus::complete){
+        // record[offset] != '*': the parser also accepts inline commands, which the AOF never has.
+        if(parsed.status != protocol::ParseStatus::complete || record[offset] != '*'){
             error = "AOF contains an invalid request";
             return false;
         }
@@ -322,7 +324,7 @@ bool rewrite_key(RewriteWriter& writer, const std::string& key, const storage::E
     };
 
     // One case per value type; a type without a case does not compile (see overloaded.h).
-    const bool emitted = std::visit(storage::overloaded{
+    const bool emitted = storage::visit_value(storage::overloaded{
         [&](const std::string& value){
             append_command(writer.record, {"SET", key, value});
             return true;
@@ -766,6 +768,55 @@ void Aof::sync_loop() {
     }
 }
 
+/*
+Close fd on a short-lived background thread (like Redis's bio_close_file). When fd is
+the last reference to a file that has lost its name (the old AOF and the old snapshot,
+replaced by rename()), close() frees all its data: for the 215 MB AOF of 1M keys that
+took 10-20 ms, while finish_rewrite() holds the database lock. -1 is ignored.
+*/
+void close_in_background(int fd) {
+    if(fd < 0) return;
+    std::thread([fd] { close(fd); }).detach();
+}
+
+bool Aof::copy_rewrite_tail(const std::string& rewrite_path, std::uint64_t& position,
+                            std::uint64_t end, std::string& error) const {
+    // O_APPEND: the bytes go after the child's records and any earlier copied part.
+    const int new_fd = open(rewrite_path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+    if(new_fd < 0){
+        error = "AOF rewrite open failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    std::string chunk(64 * 1024, '\0');
+    while(position < end){
+        const std::size_t wanted = static_cast<std::size_t>(
+            std::min<std::uint64_t>(chunk.size(), end - position));
+        const ssize_t received = pread(fd_, chunk.data(), wanted, static_cast<off_t>(position));
+        if(received < 0 && errno == EINTR) continue;
+        if(received <= 0){
+            error = "AOF tail read failed";
+            close(new_fd);
+            return false;
+        }
+        if(!write_all(new_fd, chunk.data(), static_cast<std::size_t>(received), error)){
+            close(new_fd);
+            return false;
+        }
+        position += static_cast<std::uint64_t>(received);
+    }
+    // Synced here, outside the lock, so the sync in finish_rewrite() has little left to do.
+    if(sync_file(new_fd) < 0){
+        error = "AOF rewrite sync failed: " + std::string(std::strerror(errno));
+        close(new_fd);
+        return false;
+    }
+    if(close(new_fd) < 0){
+        error = "AOF rewrite close failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    return true;
+}
+
 bool Aof::finish_rewrite(const std::string& aof_path, const std::string& rewrite_path,
                          std::uint64_t rewrite_start,
                          const std::string& next_snapshot_path,
@@ -860,11 +911,14 @@ bool Aof::finish_rewrite(const std::string& aof_path, const std::string& rewrite
     old file has already lost its name, and the kernel frees it once the last
     descriptor to it closes, which dup2() does here.
     */
+    const int old_file = dup(fd_);// keeps the old file open, so dup2() does not free it here
     if(dup2(new_fd, fd_) < 0){
         error = "AOF descriptor switch failed: " + std::string(std::strerror(errno));
+        if(old_file >= 0) close(old_file);
         close(new_fd);
         return false;
     }
+    close_in_background(old_file);
     close(new_fd);// fd_ now refers to the same open file; this extra number is not needed
     if(lseek(fd_, 0, SEEK_END) < 0){// future appends continue after the copied tail
         error = "AOF seek failed: " + std::string(std::strerror(errno));
@@ -873,10 +927,15 @@ bool Aof::finish_rewrite(const std::string& aof_path, const std::string& rewrite
 
     // Step 2 of the order above. If this fails, recovery is still correct (slow path),
     // so the AOF switch stays done.
+    // Same for the old snapshot: open it first (-1 if there is none yet), so rename()
+    // does not free it, then close it in the background.
+    const int old_snapshot = open(snapshot_path.c_str(), O_RDONLY | O_CLOEXEC);
     if(rename(next_snapshot_path.c_str(), snapshot_path.c_str()) < 0){
         error = "Snapshot rename failed: " + std::string(std::strerror(errno));
+        if(old_snapshot >= 0) close(old_snapshot);
         return false;
     }
+    close_in_background(old_snapshot);
     return sync_parent_directory(snapshot_path, error);
 }
 

@@ -46,6 +46,10 @@ if(BUILD_TESTING)
     target_compile_options(sorted-set-test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME sorted-set COMMAND sorted-set-test)
 
+    add_executable(key-table-test tests/key_table_test.cpp)# the keyspace table against std::unordered_map
+    target_compile_options(key-table-test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME key-table COMMAND key-table-test)
+
     add_executable(snapshot-test
         tests/snapshot_test.cpp
         src/persistence/snapshot.cpp

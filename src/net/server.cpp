@@ -6,6 +6,7 @@
 #include "../protocol/resp_parser.h"
 #include "../storage/database.h"
 
+#include <algorithm>
 #include <array>
 #include <arpa/inet.h>
 #include <atomic>
@@ -81,6 +82,33 @@ struct Client {
     std::size_t output_sent = 0;// bytes at the front of output already sent (see send_pending())
 };
 
+/*
+recv() for a client. Normally into `buffer` (the caller appends it to client.input).
+But while a big argument is arriving (see ParseProgress::big_argument), straight into
+that argument, which already has room for all of it: a 1 MB SET was otherwise copied
+from `buffer`, again each time client.input grew, and again out of client.input. Then
+`direct` is true and the bytes are already in place. `asked` is how much recv() was
+asked for.
+*/
+ssize_t receive_input(Client& client, char* buffer, std::size_t buffer_size,
+                      std::size_t& asked, bool& direct) {
+    protocol::ParseProgress& progress = client.parse_progress;
+    direct = progress.big_length > 0 && progress.big_argument.size() < progress.big_length + 2;
+    if (!direct) {
+        asked = buffer_size;
+        return recv(client.socket, buffer, buffer_size, 0);
+    }
+    const std::size_t have = progress.big_argument.size();
+    // At most 4 MiB per recv(), so a huge argument's buffer grows as data arrives.
+    asked = std::min<std::size_t>(progress.big_length + 2 - have, 4 * 1024 * 1024);
+    ssize_t received = -1;
+    progress.big_argument.resize_and_overwrite(have + asked, [&](char* data, std::size_t) {
+        received = recv(client.socket, data + have, asked, 0);
+        return have + (received > 0 ? static_cast<std::size_t>(received) : 0);
+    });
+    return received;
+}
+
 // Queued output not sent yet: output minus the part send_pending() already sent.
 std::size_t pending_output(const Client& client) {
     return client.output.size() - client.output_sent;
@@ -132,6 +160,10 @@ bool process_input(Client& client, storage::Database& database,
             client.output += replyy;
             client.closed_after_reply = true;
             return true;// if we return false, then that will immideatly remove this client, that's why return true
+        }
+        if (request.arguments.empty()) {// an empty inline line runs nothing (see parse_inline())
+            consumed += request.consumed;
+            continue;
         }
 
         aof.note_before_command(request.arguments, database);// see Aof::note_before_command()
@@ -306,8 +338,9 @@ Now we fork() instead:
      a new, small AOF that rebuilds that state, and the matching snapshot
      (persistence::write_rewrite_files), then exits.
   3. Parent, later, in poll(): waitpid(WNOHANG) tells us the child has finished.
-     Under the lock, Aof::finish_rewrite() appends the records written since the
-     fork and swaps the new AOF and snapshot into place.
+     Without the lock, Aof::copy_rewrite_tail() appends most of the records written
+     since the fork (see catch_up()). Then, under the lock, Aof::finish_rewrite()
+     appends the last few and swaps the new AOF and snapshot into place.
 */
 class RuntimeSnapshots {
     std::string path_;// final snapshot file: <aof>.snapshot
@@ -325,6 +358,16 @@ class RuntimeSnapshots {
         std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point captured_at_{};// fork time; becomes last_snapshot_ on success
     std::chrono::steady_clock::time_point retry_after_{};
+    bool catching_up_ = false;// the child succeeded; the tail is being copied (see catch_up())
+    int catch_up_steps_ = 0;
+
+    // finish_rewrite() copies at most this much under the lock (about 1 ms here); more
+    // is copied first by catch_up() without it.
+    static constexpr std::uint64_t max_locked_tail = 1024 * 1024;
+    // With one I/O thread every copy pauses the clients anyway, so copy at most this much
+    // per loop turn; after max_catch_up_steps turns, finish even if more arrived meanwhile.
+    static constexpr std::uint64_t single_thread_step = 4 * 1024 * 1024;
+    static constexpr int max_catch_up_steps = 64;
 
     void remove_partial_files() {
         unlink(rewrite_path_.c_str());
@@ -335,6 +378,7 @@ class RuntimeSnapshots {
     // (WNOHANG). wait = true: block until it exits (used at shutdown).
     // Returns false only for a fatal AOF error, which stops the server.
     bool collect(bool wait, std::mutex* execution_mutex, std::string& error) {
+        if(catching_up_) return catch_up(wait, execution_mutex, error);
         if(child_ < 0) return true;
 
         int status = 0;
@@ -353,12 +397,51 @@ class RuntimeSnapshots {
             return true;// the old AOF and old snapshot are untouched, so nothing is lost
         }
 
+        catching_up_ = true;
+        catch_up_steps_ = 0;
+        return catch_up(wait, execution_mutex, error);
+    }
+
+    /*
+    Copy the AOF records written since the fork onto the child's new AOF, then switch
+    files. Copying 10 MB of tail under the lock paused every client for 20-30 ms, so:
+    while more than max_locked_tail is left, copy it WITHOUT the lock (the clients keep
+    running: with I/O workers, this thread is not one of them). Records appended
+    meanwhile are picked up by the next pass. When little is left, finish under the
+    lock. With one I/O thread (no mutex), copy one step per loop turn instead, so the
+    pause is split into small ones. all = true (shutdown): finish now.
+    */
+    bool catch_up(bool all, std::mutex* execution_mutex, std::string& error) {
+        while(!all && catch_up_steps_ < max_catch_up_steps){
+            std::uint64_t end = 0;
+            {
+                // Under the lock: buffered records are written first, so end is final.
+                std::unique_lock<std::mutex> lock;
+                if(execution_mutex) lock = std::unique_lock<std::mutex>(*execution_mutex);
+                if(!aof_.flush_pending(error) || !aof_.current_offset(end, error)) return false;
+            }
+            if(end - rewrite_start_ <= max_locked_tail) break;
+            if(!execution_mutex) end = std::min(end, rewrite_start_ + single_thread_step);
+            if(!aof_.copy_rewrite_tail(rewrite_path_, rewrite_start_, end, error)){
+                // Like a failed child: drop the partial files and keep the old AOF.
+                std::cerr << error << '\n';
+                error.clear();
+                remove_partial_files();
+                catching_up_ = false;
+                retry_after_ = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+                return true;
+            }
+            catch_up_steps_++;
+            if(!execution_mutex) return true;// continue on the next loop turn
+        }
+
         // The lock keeps workers from appending while the tail is copied and the file switched.
         std::unique_lock<std::mutex> lock;
         if(execution_mutex) lock = std::unique_lock<std::mutex>(*execution_mutex);
         if(!aof_.finish_rewrite(aof_path_, rewrite_path_, rewrite_start_,
                                 next_snapshot_path_, path_, error)) return false;
 
+        catching_up_ = false;
         saved_records_ = captured_records_;
         last_snapshot_ = captured_at_;// the data is from fork time, so time the next snapshot from then
         return true;
@@ -380,7 +463,7 @@ public:
 
     bool poll(std::mutex* execution_mutex, std::string& error) {
         if(!collect(false, execution_mutex, error)) return false;
-        if(path_.empty() || child_ >= 0) return true;// no AOF, or a child is already working
+        if(path_.empty() || child_ >= 0 || catching_up_) return true;// no AOF, or a child is already working (or its snapshot is still being finished)
 
         const auto now = std::chrono::steady_clock::now();
         if(now < retry_after_) return true;
@@ -482,6 +565,13 @@ class IoWorker {
             std::size_t consumed = 0;
             std::size_t commands_this_batch = 0;
             std::string reply;
+            /*
+            Taken before the batch's first command and held until the batch ends, instead
+            of once per command: a client that pipelines 16 commands made the workers pass
+            the lock back and forth 16 times. Measured with redis-benchmark -P 16 on 2 CPUs
+            (3 threads): see the report. The batch is bounded (max_commands_per_batch).
+            */
+            std::unique_lock<std::mutex> lock(direct_execution_.mutex, std::defer_lock);
 
             // stop at max_pending_output: the client is then paused (see input_paused below)
             while(commands_this_batch < max_commands_per_batch && reply.size() < max_batch_reply &&
@@ -496,11 +586,15 @@ class IoWorker {
                     client.closed_after_reply = true;
                     return true;
                 }
+                if(parsed.arguments.empty()){// an empty inline line runs nothing (see parse_inline())
+                    consumed += parsed.consumed;
+                    continue;
+                }
 
                 std::string aof_error;
                 std::string command_reply;
                 {
-                    std::lock_guard<std::mutex> lock(direct_execution_.mutex);
+                    if(!lock.owns_lock()) lock.lock();
                     direct_execution_.aof.note_before_command(// see Aof::note_before_command()
                         parsed.arguments, direct_execution_.database);
                     command_reply = commands::execute_command(
@@ -523,6 +617,7 @@ class IoWorker {
                 consumed += parsed.consumed;
                 commands_this_batch++;
             }
+            if(lock.owns_lock()) lock.unlock();
 
             if(consumed == 0) break;
             if(client.output.empty()) client.output = std::move(reply);// no copy (see send_pending())
@@ -554,17 +649,19 @@ class IoWorker {
             while(reads_this_turn < 4){
 
                 char buffer[read_chunk_size];
-                ssize_t received = recv(socket, buffer, sizeof(buffer), 0);
+                std::size_t asked = 0;
+                bool direct = false;// see receive_input()
+                ssize_t received = receive_input(client, buffer, sizeof(buffer), asked, direct);
 
                 if(received > 0){
                     std::size_t count = static_cast<std::size_t>(received);
-                    if(count > max_pending_input - client.input.size()){
+                    if(!direct && count > max_pending_input - client.input.size()){
                         std::cerr << "Client input buffer limit reached\n";
                         remove = true;
                         break;
                     }
 
-                    client.input.append(buffer, count);
+                    if(!direct) client.input.append(buffer, count);
                     if(!process_input(client)){
                         remove = true;
                         break;
@@ -573,7 +670,7 @@ class IoWorker {
                     if(client.closed_after_reply || client.input_paused) break;
                     // Fewer bytes than asked for: the socket is empty now, so another recv()
                     // would only return EAGAIN. Level triggering reports it again if more arrives.
-                    if(count < sizeof(buffer)) break;
+                    if(count < asked) break;
                 } 
                 else if(received == 0){
                     client.read_closed = true;
@@ -970,6 +1067,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
         std::cerr << aof_error << '\n';
         return 1;
     }
+    database.keep_arguments = aof.enabled();// see Database::keep_arguments
 
     if(stop_requested.load(std::memory_order_relaxed)) return 0;
 
@@ -1138,21 +1236,23 @@ int run_server(std::uint16_t port, const std::string& aof_path,
                 int reads_this_turn = 0;
                 while (reads_this_turn < 4) {
                     char buffer[read_chunk_size];
-                    ssize_t received = recv(client.socket, buffer, sizeof(buffer), 0);
+                    std::size_t asked = 0;
+                    bool direct = false;// see receive_input()
+                    ssize_t received = receive_input(client, buffer, sizeof(buffer), asked, direct);
                     if (received > 0) {
                         auto count = static_cast<std::size_t>(received);
-                        if (count > max_pending_input - client.input.size()) {
+                        if (!direct && count > max_pending_input - client.input.size()) {
                             std::cerr << "Client input buffer limit reached\n";
                             remove = true;
                             break;
                         }
-                        client.input.append(buffer, count);
+                        if (!direct) client.input.append(buffer, count);
                         if (!process_input(client, database, aof, aof_failed)) {
                             remove = true;
                             break;
                         }
                         if(client.closed_after_reply || client.input_paused) break;
-                        if (count < sizeof(buffer)) break;// the socket is empty (see IoWorker::handle_client_event())
+                        if (count < asked) break;// the socket is empty (see IoWorker::handle_client_event())
                     } 
                     else if (received == 0) {
                         client.read_closed = true;

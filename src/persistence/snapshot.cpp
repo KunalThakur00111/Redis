@@ -198,7 +198,7 @@ bool read_value_of_type(std::uint64_t type, Reader& reader, storage::Entry& entr
         error = "Snapshot value type is unsupported";
         return false;
     } else {
-        using T = std::variant_alternative_t<I, Value>;
+        using T = typename storage::Unboxed<std::variant_alternative_t<I, Value>>::type;
         static_assert(snapshot_type_tag<T> != 0, "give this value type a snapshot_type_tag");
         if(type != snapshot_type_tag<T>) return read_value_of_type<I + 1>(type, reader, entry, error);
         T value;
@@ -250,7 +250,7 @@ std::string encode_snapshot(const storage::Database& database, std::uint64_t aof
 
         append_string(output, item.first);// key
         // One case per value type; a type without a case does not compile (see overloaded.h).
-        std::visit(storage::overloaded{
+        storage::visit_value(storage::overloaded{
             [&](const std::string& value){
                 append_unsigned(output, snapshot_type_tag<std::string>, 1);
                 append_expiry(output, entry);

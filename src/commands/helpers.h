@@ -66,7 +66,7 @@ T* find_value(storage::Database& database, const std::string& key, bool& wrong_t
     wrong_type = false;
     auto found = database.find_live(key);
     if (found == database.values.end()) return nullptr;
-    T* value = std::get_if<T>(&found->second.value);
+    T* value = storage::value_if<T>(found->second.value);
     wrong_type = value == nullptr;
     return value;
 }
@@ -75,7 +75,7 @@ T* find_value(storage::Database& database, const std::string& key, bool& wrong_t
 template<class T>
 T& create_value(storage::Database& database, const std::string& key) {
     auto inserted = database.insert_entry(key, storage::Entry{T{}, std::nullopt});
-    return std::get<T>(inserted.first->second.value);
+    return *storage::value_if<T>(inserted.first->second.value);
 }
 
 void delete_if_empty(storage::Database& database, const std::string& key);
@@ -98,24 +98,11 @@ std::string bulk_array(const Strings& strings) {
 
 std::int64_t now_milliseconds();
 std::string expire_deadline(const std::string& text, const std::string& unit, const std::string& command, std::int64_t& deadline);
-// A random element of an unordered_set or unordered_map, in O(1) on average: a random
-// bucket, then a random element in it. (Nearly fair; Redis's own pick is not exactly
-// fair either.) After many deletions most buckets are empty, so after 100 empty buckets
-// it falls back to walking to a random position.
+// A random element of a Set, Hash or sorted-set index (see KeyTable::random_element()).
 template<class Container>
 const typename Container::value_type& random_element(const Container& container,
                                                      std::mt19937_64& random) {
-    for (int attempt = 0; attempt < 100; attempt++) {
-        const std::size_t bucket = random() % container.bucket_count();
-        const std::size_t size = container.bucket_size(bucket);
-        if (size == 0) continue;
-        auto in_bucket = container.begin(bucket);
-        std::advance(in_bucket, static_cast<std::ptrdiff_t>(random() % size));
-        return *in_bucket;
-    }
-    auto position = container.begin();
-    std::advance(position, static_cast<std::ptrdiff_t>(random() % container.size()));
-    return *position;
+    return container.random_element(random);
 }
 
 std::mt19937_64& random_engine();

@@ -126,7 +126,7 @@ std::string lindex_command([[maybe_unused]] const std::string& name,
     auto found = database.find_live(arguments[1]);
     if(found == database.values.end()) return "$-1\r\n";
 
-    auto* list = std::get_if<std::deque<std::string>>(&found->second.value);
+    auto* list = storage::value_if<std::deque<std::string>>(found->second.value);
     if(list == nullptr) return wrong_type_error;
 
     std::int64_t index = 0;

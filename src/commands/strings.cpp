@@ -55,13 +55,18 @@ std::string set_command([[maybe_unused]] const std::string& name,
     const bool exists = found != database.values.end();
     if ((nx && exists) || (xx && !exists)) return get ? old_reply : "$-1\r\n";
 
+    // Moved when nothing reads the arguments afterwards (see Database::keep_arguments):
+    // a 1 MB value is then not copied. const_cast is safe: execute_command() gets the
+    // server's own, non-const argument vector.
+    std::string value = database.keep_arguments ? arguments[2]
+                                                : std::move(const_cast<std::string&>(arguments[2]));
     if (expire) {
-        database.set(arguments[1], arguments[2], deadline_ms);
+        database.set(arguments[1], std::move(value), deadline_ms);
     } else if (keep_ttl && exists && found->second.expires_at_ms) {
         const std::int64_t kept = *found->second.expires_at_ms;
-        database.set(arguments[1], arguments[2], kept);
+        database.set(arguments[1], std::move(value), kept);
     } else {
-        database.set(arguments[1], arguments[2]);
+        database.set(arguments[1], std::move(value));
     }
     return get ? old_reply : "+OK\r\n";
 }

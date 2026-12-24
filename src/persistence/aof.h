@@ -102,6 +102,14 @@ class Aof {
                             const std::string& next_snapshot_path,
                             const std::string& snapshot_path, std::string& error);
 
+        // Before finish_rewrite(): append the old file's bytes [position, end) to
+        // rewrite_path, fdatasync it, and move position to end. Needs no lock: those
+        // bytes are already written and never change, and only finish_rewrite() (on this
+        // same thread) switches fd_. Most of the tail is copied this way while clients
+        // keep running, so finish_rewrite() has only the last few records left to copy.
+        bool copy_rewrite_tail(const std::string& rewrite_path, std::uint64_t& position,
+                               std::uint64_t end, std::string& error) const;
+
 };
 
 // AOF shrinking, step 2 (runs in the forked child). Writes rewrite_path as a new,

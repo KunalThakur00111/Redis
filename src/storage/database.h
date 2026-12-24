@@ -10,16 +10,20 @@
 #include <deque>
 #include <variant>
 #include <unordered_set>
+#include <memory>
+#include <limits>
+#include <type_traits>
 
+#include "key_table.h"
 #include "sorted_set.h"
 
 namespace storage {
 
 // A Redis hash maps field names to string values.
-using Hash = std::unordered_map<std::string, std::string>;
+using Hash = KeyTable<std::string>;// grows step by step, see key_table.h
 
 // A set contains unique string members; members do not have values.
-using Set = std::unordered_set<std::string>;
+using Set = KeyTable<NoValue>;// the members are the keys
 
 // HGET must distinguish a missing field from a key holding the wrong data type.
 struct HashGetResult{
@@ -35,14 +39,93 @@ struct ListPopResult{
     std::vector<std::string> elements;
 };
 
+/*
+A value kept in its own heap allocation, so the variant below holds only a pointer for
+it. std::deque alone is 80 bytes and a SortedSet 88, and a variant is as big as its
+biggest type: every key paid for them, even plain strings. With the big types boxed,
+the variant shrinks from 96 to 40 bytes (measured with 1M keys of 100 bytes: 298 MB of
+memory before, 252 MB after). Strings, the most common type, stay inline.
+It copies like the value itself (a deep copy), and converts from a T, so
+Entry{Hash{}, ...} still works. Read it through value_if() / visit_value() below.
+*/
+template<class T>
+class Box {
+    std::unique_ptr<T> value_;
+public:
+    Box() : value_(std::make_unique<T>()) {}
+    Box(T value) : value_(std::make_unique<T>(std::move(value))) {}// implicit on purpose
+    Box(const Box& other) : value_(std::make_unique<T>(*other.value_)) {}
+    Box& operator=(const Box& other) { value_ = std::make_unique<T>(*other.value_); return *this; }
+    Box(Box&&) noexcept = default;
+    Box& operator=(Box&&) noexcept = default;
+    T& get() { return *value_; }
+    const T& get() const { return *value_; }
+};
+
+template<class T> T& unbox(T& value) { return value; }
+template<class T> const T& unbox(const T& value) { return value; }
+template<class T> T& unbox(Box<T>& value) { return value.get(); }
+template<class T> const T& unbox(const Box<T>& value) { return value.get(); }
+
+template<class T> struct Unboxed { using type = T; };
+template<class T> struct Unboxed<Box<T>> { using type = T; };
+
+using Value = std::variant<Box<std::deque<std::string>>, std::string, Box<Hash>, Box<Set>, Box<SortedSet>>;
+
+// Like std::get_if<T>(&value), for T stored directly or in a Box.
+template<class T>
+T* value_if(Value& value) {
+    if constexpr (std::is_same_v<T, std::string>) return std::get_if<std::string>(&value);
+    else {
+        auto* boxed = std::get_if<Box<T>>(&value);
+        return boxed ? &boxed->get() : nullptr;
+    }
+}
+template<class T>
+const T* value_if(const Value& value) {
+    if constexpr (std::is_same_v<T, std::string>) return std::get_if<std::string>(&value);
+    else {
+        const auto* boxed = std::get_if<Box<T>>(&value);
+        return boxed ? &boxed->get() : nullptr;
+    }
+}
+
+// Like std::visit(visitor, value), but the visitor gets the value itself, never a Box.
+template<class Visitor, class V>
+decltype(auto) visit_value(Visitor&& visitor, V&& value) {
+    return std::visit([&](auto&& held) -> decltype(auto) { return visitor(unbox(held)); },
+                      std::forward<V>(value));
+}
+
+/*
+Used like std::optional<std::int64_t>, but 8 bytes instead of 16 (the optional's flag
+is padded to 8 bytes): the smallest int64 means "no expiry". A deadline of exactly that
+value (PEXPIREAT -9223372036854775808) is stored one millisecond later; both are far
+in the past, so the key expires either way.
+*/
+class Expiry {
+    static constexpr std::int64_t none_ = std::numeric_limits<std::int64_t>::min();
+    std::int64_t ms_ = none_;
+public:
+    constexpr Expiry() = default;
+    constexpr Expiry(std::nullopt_t) {}
+    constexpr Expiry(std::int64_t ms) : ms_(ms == none_ ? none_ + 1 : ms) {}
+    constexpr Expiry(const std::optional<std::int64_t>& ms) : Expiry() { if (ms) *this = Expiry(*ms); }
+    constexpr bool has_value() const { return ms_ != none_; }
+    constexpr explicit operator bool() const { return has_value(); }
+    constexpr std::int64_t operator*() const { return ms_; }
+    constexpr void reset() { ms_ = none_; }
+    friend constexpr bool operator==(const Expiry&, const Expiry&) = default;
+};
+
 struct Entry{
-    std::variant<std::deque<std::string>, std::string, Hash, Set, SortedSet> value;
-    std::optional<std::int64_t> expires_at_ms;// store expiry in absolute unix millisecond
+    Value value;
+    Expiry expires_at_ms;// store expiry in absolute unix millisecond
     std::size_t key_slot = 0;// this key's position in Database::key_slots (set by insert_entry())
 };
 
 struct Database {
-    using Values = std::unordered_map<std::string, Entry>;
+    using Values = KeyTable<Entry>;// grows step by step, see key_table.h
     Values values;
 
     /*
@@ -56,7 +139,8 @@ struct Database {
     Only insert_entry(), erase_entry(), clear_all() and rename() change it, so keys
     must be added and removed only through them.
     */
-    std::vector<Values::value_type*> key_slots;
+    // A deque, not a vector: a vector copies itself to grow (a 6 ms pause at 2 million keys).
+    std::deque<Values::value_type*> key_slots;
 
     Database() = default;
     // key_slots points into `values`: a copy would point into the original. Moving is
@@ -94,8 +178,9 @@ struct Database {
         return *entry.expires_at_ms <= now_ms;
     }
 
-    std::vector<std::string> expiring_keys;// only keeping keys that have an expiry 
-    std::unordered_map<std::string, std::size_t> expiry_positions;// there positions, expiring_keys[expiry_positions[key]] == key
+    // (a deque and a KeyTable, so that growing never pauses: see key_slots and key_table.h)
+    std::deque<std::string> expiring_keys;// only keeping keys that have an expiry 
+    KeyTable<std::size_t> expiry_positions;// there positions, expiring_keys[expiry_positions[key]] == key// there positions, expiring_keys[expiry_positions[key]] == key
     std::size_t expiry_cursor=0;
 
     /*
@@ -110,6 +195,10 @@ struct Database {
     */
     bool loading = false;
     std::vector<std::string> expired_keys;
+    // false when nothing reads a command's arguments after it has run (the server
+    // without an AOF): then SET moves its value into the key instead of copying it.
+    // true by default, because the AOF logs the arguments after the command.
+    bool keep_arguments = true;
     // A command whose effect cannot be replayed by running it again (SPOP picks random
     // members) puts here the commands that do replay it ("SREM key m1 m2"); the AOF logs
     // those instead of the command, then clears this. An empty entry logs nothing (GETEX
@@ -139,7 +228,7 @@ struct Database {
     }
 
     // Remove the map entry and its expiry-index entry together.
-    void erase_entry(std::unordered_map<std::string, Entry>::iterator found) {
+    void erase_entry(Values::iterator found) {
         untrack_expiry(found->first);
         // its slot gets the last slot's key (see key_slots)
         const std::size_t slot = found->second.key_slot;
@@ -149,7 +238,7 @@ struct Database {
         values.erase(found);
     }
     
-    auto find_live(const std::string& key){// actually the return type is std::unordered_map<std::string, Entry>::iterator
+    auto find_live(const std::string& key){// actually the return type is Values::iterator
         auto found = values.find(key);
         if(found==values.end() || !found->second.expires_at_ms){
             return found;
@@ -229,13 +318,15 @@ struct Database {
         return true;
     }
 
-    void set(const std::string& key, const std::string& value, const std::optional<std::int64_t>& deadline_ms = std::nullopt){
+    // `value` by value: SET passes its argument with std::move() when it may (see
+    // keep_arguments), so a big value is not copied at all.
+    void set(const std::string& key, std::string value, const std::optional<std::int64_t>& deadline_ms = std::nullopt){
         untrack_expiry(key);
         auto found = values.find(key);
         if(found == values.end()){
-            found = insert_entry(key, Entry{value, deadline_ms}).first;
+            found = insert_entry(key, Entry{std::move(value), deadline_ms}).first;
         } else {
-            found->second.value = value;// keeps its slot in key_slots
+            found->second.value = std::move(value);// keeps its slot in key_slots
             found->second.expires_at_ms = deadline_ms;
         }
         if(deadline_ms){
@@ -343,7 +434,7 @@ struct Database {
             return 1;
         }
 
-        auto* list = std::get_if<std::deque<std::string>>(&found->second.value);
+        auto* list = value_if<std::deque<std::string>>(found->second.value);
         if(list == nullptr) return std::nullopt;
         list->push_front(element);
         return list->size();
@@ -353,7 +444,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return std::vector<std::string>{};
 
-        auto *ptr = std::get_if<std::deque<std::string>>(&found->second.value);
+        auto *ptr = value_if<std::deque<std::string>>(found->second.value);
         if(ptr == nullptr){
             return std::nullopt;
         }
@@ -382,7 +473,7 @@ struct Database {
             return 1;
         }
 
-        auto* list = std::get_if<std::deque<std::string>>(&found->second.value);
+        auto* list = value_if<std::deque<std::string>>(found->second.value);
         if(list == nullptr) return std::nullopt;
 
         list->push_back(element);
@@ -393,7 +484,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return {false, false, {}};
 
-        auto* list = std::get_if<std::deque<std::string>>(&found->second.value);
+        auto* list = value_if<std::deque<std::string>>(found->second.value);
         if(list == nullptr) return {true, true, {}};
 
         ListPopResult result{false, true, {}};
@@ -428,7 +519,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return std::size_t{0};
 
-        auto* list = std::get_if<std::deque<std::string>>(&found->second.value);
+        auto* list = value_if<std::deque<std::string>>(found->second.value);
         if(list == nullptr) return std::nullopt;
 
         return list->size();
@@ -443,7 +534,7 @@ struct Database {
             found = insert_entry(key, Entry{Hash{}, std::nullopt}).first;
         }
 
-        auto* hash = std::get_if<Hash>(&found->second.value);
+        auto* hash = value_if<Hash>(found->second.value);
         if(hash == nullptr) return std::nullopt; // Wrong data type.
 
         // second is true for a new field and false when an existing field was replaced.
@@ -455,7 +546,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return {false, std::nullopt};
 
-        auto* hash = std::get_if<Hash>(&found->second.value);
+        auto* hash = value_if<Hash>(found->second.value);
         if(hash == nullptr) return {true, std::nullopt};
 
         auto field_found = hash->find(field);
@@ -468,7 +559,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return false;
 
-        auto* hash = std::get_if<Hash>(&found->second.value);
+        auto* hash = value_if<Hash>(found->second.value);
         if(hash == nullptr) return std::nullopt;
 
         const bool removed = hash->erase(field) != 0;
@@ -483,7 +574,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return std::size_t{0};
 
-        auto* hash = std::get_if<Hash>(&found->second.value);
+        auto* hash = value_if<Hash>(found->second.value);
         if(hash == nullptr) return std::nullopt;
 
         return hash->size();
@@ -498,7 +589,7 @@ struct Database {
             return true;
         }
 
-        auto* set = std::get_if<Set>(&found->second.value);
+        auto* set = value_if<Set>(found->second.value);
         if(set == nullptr) return std::nullopt;
  
         // insert returns false when this member was already present.
@@ -515,7 +606,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return false;
 
-        auto* set = std::get_if<Set>(&found->second.value);
+        auto* set = value_if<Set>(found->second.value);
         if(set == nullptr) return std::nullopt;
 
         const bool removed = set->erase(member) != 0;
@@ -530,7 +621,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return false;
 
-        auto* set = std::get_if<Set>(&found->second.value);
+        auto* set = value_if<Set>(found->second.value);
         if(set == nullptr) return std::nullopt;
 
         return set->find(member) != set->end();
@@ -540,7 +631,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return std::size_t{0};
 
-        auto* set = std::get_if<Set>(&found->second.value);
+        auto* set = value_if<Set>(found->second.value);
         if(set == nullptr) return std::nullopt;
 
         return set->size();
@@ -550,7 +641,7 @@ struct Database {
         auto found = find_live(key);
         if(found == values.end()) return std::vector<std::string>{};
 
-        auto* set = std::get_if<Set>(&found->second.value);
+        auto* set = value_if<Set>(found->second.value);
         if(set == nullptr) return std::nullopt;
 
         std::vector<std::string> members;

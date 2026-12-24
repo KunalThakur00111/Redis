@@ -29,7 +29,19 @@ namespace protocol {
         std::size_t argument_count = 0;// from the "*N" line; 0 while that line is not read yet
         std::size_t next = 0;// bytes of this request parsed so far, counted from its first byte
         std::vector<std::string> arguments;// the arguments finished so far
+        /*
+        A big argument (at least big_argument_size, like Redis's PROTO_MBULK_BIG_ARG) whose
+        content is still arriving is collected here instead of in the caller's input:
+        big_length is its length (0 when there is none), big_argument its content and
+        then "\r\n" (big_length + 2 bytes when complete), and `next` is already past it.
+        The server reads the rest of it straight into big_argument, which then becomes
+        the argument itself: a 1 MB value is not copied out of the input buffer.
+        */
+        std::size_t big_length = 0;
+        std::string big_argument;
     };
+
+    constexpr std::size_t big_argument_size = 32 * 1024;
 
     // Largest request the parser accepts, as in Redis (proto-max-bulk-len and the
     // multibulk limit for a client).
