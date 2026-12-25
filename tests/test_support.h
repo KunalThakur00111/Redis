@@ -63,7 +63,9 @@ inline std::uint16_t available_port() {
     return ntohs(address.sin_port);
 }
 
-inline Fd connect_to(std::uint16_t port, int timeout_seconds = 2) {
+// timeout_seconds: how long a send or receive may wait. 10, not 2: an unoptimized
+// (Debug) server needs more than 2 s for some big replies (big-reply failed there).
+inline Fd connect_to(std::uint16_t port, int timeout_seconds = 10) {
     Fd socket_fd(socket(AF_INET, SOCK_STREAM, 0));
     if(socket_fd.get() < 0) throw std::runtime_error("socket failed");
     timeval timeout{timeout_seconds, 0};

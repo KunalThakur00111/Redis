@@ -867,7 +867,8 @@ public:
 int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
                       persistence::Aof& aof, std::uint16_t port, int io_threads,
                       const std::string& aof_path,
-                      const std::vector<SnapshotRule>& snapshot_rules) {
+                      const std::vector<SnapshotRule>& snapshot_rules,
+                      const std::string& bind_address) {
 
     DirectExecution direct_execution{database, aof, {}};
     RuntimeSnapshots snapshots(aof_path, database, aof, snapshot_rules);
@@ -894,7 +895,7 @@ int run_threaded_loop(int listener, int epoll_fd, storage::Database& database,
     int exit_status = 0;
     std::size_t next_worker = 0;
     std::array<epoll_event, 128> ready_events{};
-    std::cout << "Listening on 0.0.0.0:" << port << " with " << io_threads
+    std::cout << "Listening on " << bind_address << ':' << port << " with " << io_threads
               << " I/O threads (including acceptor)\n";
 
     while(!stop_requested.load(std::memory_order_relaxed)){
@@ -1007,7 +1008,8 @@ bool save_shutdown_snapshot(const std::string& aof_path, storage::Database& data
 
 int run_server(std::uint16_t port, const std::string& aof_path,
                bool sync_every_second, int io_threads,
-               const std::vector<SnapshotRule>& snapshot_rules) {
+               const std::vector<SnapshotRule>& snapshot_rules,
+               const std::string& bind_address) {
 
     storage::Database database;
     persistence::Aof aof(sync_every_second ? persistence::SyncPolicy::every_second
@@ -1086,11 +1088,17 @@ int run_server(std::uint16_t port, const std::string& aof_path,
         return 1;
     }
 
-    // Accept IPv4 connections on every local network interface.
+    // Accept IPv4 connections on bind_address only: 127.0.0.1 (the default) is this
+    // machine only, 0.0.0.0 is every local network interface. inet_pton() turns the
+    // text "a.b.c.d" into the 4-byte address (returns 1 on success).
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (inet_pton(AF_INET, bind_address.c_str(), &address.sin_addr) != 1) {
+        std::cerr << "Invalid bind address: " << bind_address << '\n';
+        close(listener);
+        return 1;
+    }
 
     if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
         listen(listener, SOMAXCONN) < 0 || !make_nonblocking(listener)) {
@@ -1122,7 +1130,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
     if(io_threads > 1){
         int exit_status = run_threaded_loop(listener, epoll_fd, database, aof,
                                              port, io_threads, aof_path,
-                                             snapshot_rules);
+                                             snapshot_rules, bind_address);
         close(epoll_fd);
         close(listener);
         if(!aof.stop_and_sync(aof_error)){
@@ -1141,7 +1149,7 @@ int run_server(std::uint16_t port, const std::string& aof_path,
     RuntimeSnapshots snapshots(aof_path, database, aof, snapshot_rules);
     int exit_status = 0;
     bool aof_failed = false;
-    std::cout << "Listening on 0.0.0.0:" << port << '\n';
+    std::cout << "Listening on " << bind_address << ':' << port << '\n';
 
     // One epoll_wait() returns readiness for both the listener and clients.
     std::array<epoll_event, 128> ready_events{};

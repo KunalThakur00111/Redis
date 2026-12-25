@@ -111,11 +111,12 @@ cmake --build build
 ./build/redis-server --port 6380 --io-threads 1
 ```
 
-By default the server listens on `0.0.0.0:6379`, meaning all IPv4 network
-interfaces. `--port` accepts a number from 1 to 65535.
-Local clients can use `127.0.0.1`; clients on other devices should use this
-Linux machine's network IP address. The server currently has no authentication,
-so only expose the selected port on a network you trust. Ctrl+C (SIGINT) and
+By default the server listens on `127.0.0.1:6379`, meaning only programs on this
+machine can connect. `--port` accepts a number from 1 to 65535.
+To accept clients on other devices, add `--bind 0.0.0.0` (every IPv4 network
+interface) or `--bind` with one of this machine's addresses; those clients then use
+this Linux machine's network IP address. The server currently has no authentication,
+so only do that on a network you trust. Ctrl+C (SIGINT) and
 `kill` (SIGTERM) both exit through cleanup and attempt to sync pending AOF
 writes before the process exits.
 If the selected port is already occupied, stop the process using that port

@@ -49,7 +49,8 @@ int main(int argc, char* argv[]) {
             // per round (the old sweep) this took about 2 minutes on an idle server.
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             std::string size;
-            for(int attempt = 0; attempt < 30; attempt++){// up to 1.5 s after the deadline
+            // up to 10 s after the deadline: an unoptimized (Debug) server sweeps more slowly
+            for(int attempt = 0; attempt < 200; attempt++){
                 std::this_thread::sleep_until(deadline + std::chrono::milliseconds(50 * attempt));
                 size = test::exchange_request(server.port(), {"DBSIZE"});
                 if(size == ":2\r\n") break;

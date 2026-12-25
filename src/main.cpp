@@ -1,5 +1,7 @@
 #include "net/server.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <sys/prctl.h>
 
@@ -52,6 +54,8 @@ int main(int argc, char* argv[]) {
     bool fsync_seen = false;
     bool io_threads_seen = false;
     bool save_seen = false;
+    bool bind_seen = false;
+    std::string bind_address = "127.0.0.1";// this machine only; --bind 0.0.0.0 for every interface
     bool sync_every_second = true;
     int io_threads = default_io_threads();
     std::vector<net::SnapshotRule> snapshot_rules{{3600, 1}, {300, 100}, {60, 10000}};
@@ -89,6 +93,12 @@ int main(int argc, char* argv[]) {
                requested_threads < 1 || requested_threads > 16) break;
             io_threads = requested_threads;
             io_threads_seen = true;
+        } else if(option == "--bind" && !bind_seen){
+            // An IPv4 address such as 127.0.0.1 or 0.0.0.0; inet_pton() returns 1 if it is valid.
+            in_addr parsed{};
+            if(inet_pton(AF_INET, argv[i + 1], &parsed) != 1) break;
+            bind_address = argv[i + 1];
+            bind_seen = true;
         } else if(option == "--save"){
             const std::string_view text(argv[i + 1]);
             const std::size_t separator = text.find(':');
@@ -116,13 +126,13 @@ int main(int argc, char* argv[]) {
             if(fsync_seen && !aof_seen) break;
             if(save_seen && !aof_seen) break;
             return net::run_server(port, aof_path, sync_every_second,
-                                   io_threads, snapshot_rules);
+                                   io_threads, snapshot_rules, bind_address);
         }
     }
 
     if(argc == 1) return net::run_server(port, aof_path, sync_every_second, io_threads);
     std::cerr << "Usage: " << argv[0]
               << " [--port 1-65535] [--aof path] [--aof-fsync always|everysec]"
-              << " [--io-threads 1-16] [--save seconds:changes]...\n";
+              << " [--io-threads 1-16] [--save seconds:changes]... [--bind IPv4 address]\n";
     return 1;
 }
